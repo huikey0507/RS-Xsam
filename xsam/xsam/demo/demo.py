@@ -549,11 +549,47 @@ class XSamDemo:
                 return None, None, None
 
         output_ids = llm_outputs.sequences
-        generation_output = self.tokenizer.decode(output_ids[0]).strip()
+        llm_input = self._decode_input_ids(input_ids[0].tolist())
+        
+        # 提取只包含新生成token的部分（移除输入部分）
+        input_length = input_ids[0].shape[0]
+        output_length = output_ids[0].shape[0]
+        
+        # 获取新生成的token IDs
+        if output_length > input_length:
+            generated_ids = output_ids[0][input_length:]
+            # 只解码新生成的部分
+            generation_output = self.tokenizer.decode(generated_ids, skip_special_tokens=True).strip()
+        else:
+            # 如果输出长度等于或小于输入长度，说明没有生成新内容或立即停止了
+            # 尝试解码完整输出，然后手动移除输入部分
+            full_output = self.tokenizer.decode(output_ids[0], skip_special_tokens=True).strip()
+            # 移除输入部分（如果存在）
+            if llm_input and full_output.startswith(llm_input):
+                generation_output = full_output[len(llm_input):].strip()
+            else:
+                # 如果无法匹配，尝试更宽松的匹配（去除首尾空格后比较）
+                llm_input_stripped = llm_input.strip()
+                full_output_stripped = full_output.strip()
+                if llm_input_stripped and full_output_stripped.startswith(llm_input_stripped):
+                    generation_output = full_output_stripped[len(llm_input_stripped):].strip()
+                else:
+                    # 如果仍然无法匹配，返回完整输出（可能输入已经被处理过）
+                    generation_output = full_output_stripped
+            
+            # 调试信息：如果仍然没有生成内容，记录警告
+            if not generation_output or generation_output == "":
+                print_log(
+                    f"Warning: No new content generated. Input length: {input_length}, "
+                    f"Output length: {output_length}, Input: {repr(llm_input)}, "
+                    f"Full output: {repr(full_output)}",
+                    logger="current"
+                )
+        
+        # 清理特殊标记
         generation_output = generation_output.replace("<|end|>", "").replace("<p> ", "<p>").replace("</p> ", "</p>")
         if task_name != "gcgseg":
             generation_output = generation_output.replace("<p>", "").replace("</p>", "")
-        llm_input = self._decode_input_ids(input_ids[0].tolist())
 
         input_phrases = []
         output_phrases = []
@@ -567,21 +603,28 @@ class XSamDemo:
         phrases = output_phrases or input_phrases
 
         print_log(f"Sample output of {task_name}:\n" f"{llm_input + generation_output}\n", logger="current")
-        self.visualizer.metadata = metadata
-
-        try:
-            visualized_image = self.visualizer.draw_predictions(
-                image,
-                data_name=task_name_postprocess,
-                phrases=phrases,
-                **(seg_outputs[0]),
-            )
-            # visualized_image.save("visualized_image.png")
-        except Exception as e:
-            print_log(f"Error in {task_name} visualization: {e}\n{traceback.format_exc()}", logger="current")
+        
+        # 对于对话任务（imgconv），可能没有分割输出，跳过可视化
+        if seg_outputs is None or len(seg_outputs) == 0:
             return llm_input, generation_output, None
-
-        return llm_input, generation_output, visualized_image.get_image()
+        
+        # 尝试可视化（仅当有分割输出时）
+        if self.visualizer is not None:
+            self.visualizer.metadata = metadata
+            try:
+                visualized_image = self.visualizer.draw_predictions(
+                    image,
+                    data_name=task_name_postprocess,
+                    phrases=phrases,
+                    **(seg_outputs[0]),
+                )
+                # visualized_image.save("visualized_image.png")
+                return llm_input, generation_output, visualized_image.get_image()
+            except Exception as e:
+                print_log(f"Error in {task_name} visualization: {e}\n{traceback.format_exc()}", logger="current")
+                return llm_input, generation_output, None
+        else:
+            return llm_input, generation_output, None
 
 
 def main():

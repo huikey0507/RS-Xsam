@@ -114,6 +114,11 @@ class XSamModel(BaseModel):
             dispatch_modules(self.llm)
 
         self.postprocess_fn = postprocess_fn
+        # Initialize token indices to -1 by default
+        self.seg_token_idx = -1
+        self.cls_token_idx = -1
+        self.pstart_token_idx = -1
+        self.pend_token_idx = -1
         if special_tokens is not None:
             self._add_special_tokens(special_tokens)
 
@@ -221,11 +226,23 @@ class XSamModel(BaseModel):
         state_dict = super().state_dict()
         if s1_pretrained_pth is not None:
             pretrained_state_dict = guess_load_checkpoint(s1_pretrained_pth)
-            self.load_state_dict(pretrained_state_dict, strict=False)
+            
+            # 智能处理class_predictor的形状不匹配
+            filtered_pretrained_dict = {}
+            for key, value in pretrained_state_dict.items():
+                if 'class_predictor' in key:
+                    # 跳过class_predictor相关的权重，因为类别数可能不匹配
+                    print_log(f"Skipping {key} due to potential class number mismatch", logger="current")
+                    continue
+                else:
+                    filtered_pretrained_dict[key] = value
+            
+            self.load_state_dict(filtered_pretrained_dict, strict=False)
 
-            matched_keys = [k for k in pretrained_state_dict.keys() if k in state_dict.keys()]
+            matched_keys = [k for k in filtered_pretrained_dict.keys() if k in state_dict.keys()]
             print_log(f"Load s1_pretrained_pth from {s1_pretrained_pth}", logger="current")
-            print_log(f"Matched keys: {len(matched_keys)} / {len(pretrained_state_dict.keys())}", logger="current")
+            print_log(f"Matched keys: {len(matched_keys)} / {len(filtered_pretrained_dict.keys())}", logger="current")
+            print_log(f"Skipped class_predictor weights due to class number mismatch", logger="current")
 
         if s2_pretrained_pth is not None:
             pretrained_state_dict = guess_load_checkpoint(s2_pretrained_pth)
@@ -456,11 +473,12 @@ class XSamModel(BaseModel):
                 if hasattr(self, "seg_projector"):
                     seg_pixel_values = self.seg_projector(seg_visual_outputs.hidden_states[self.visual_select_layer])
                     seg_pixel_values = seg_pixel_values.to(self.llm.dtype)
-
+                #################
                 if hasattr(self, "seg_connector"):
-                    seg_image_embeddings = self.seg_connector(
-                        [seg_visual_outputs.hidden_states[i] for i in self.seg_select_layers]
-                    )
+                   seg_image_embeddings = self.seg_connector(
+                       [seg_visual_outputs.hidden_states[i] for i in self.seg_select_layers]
+                   )
+                
                 elif self.segmentor.pixel_decoder is not None and hasattr(seg_visual_outputs, "feature_maps"):
                     seg_image_embeddings = seg_visual_outputs.feature_maps
 
@@ -470,6 +488,7 @@ class XSamModel(BaseModel):
                     "seg_pixel_values": None,
                     "seg_image_embeddings": seg_image_embeddings,
                 }
+                #print(f"🔍 forward中设置extra_data_dict: seg_image_embeddings = {[feat.shape for feat in seg_image_embeddings] if seg_image_embeddings is not None else None}")
                 del seg_visual_outputs
             else:
                 # here, seg_pixel_values is image_processor output
@@ -500,6 +519,7 @@ class XSamModel(BaseModel):
             data_dict = prepare_inputs_labels_for_multimodal(llm=self.llm, **data_dict)
 
         data_dict.update(extra_data_dict)
+        #print(f"🔍 forward中合并后data_dict包含: seg_image_embeddings = {[feat.shape for feat in data_dict.get('seg_image_embeddings', [])] if data_dict.get('seg_image_embeddings') is not None else None}")
 
         if mode == "loss":
             return self.compute_loss(data_dict, data_samples, **kwargs)
@@ -523,6 +543,7 @@ class XSamModel(BaseModel):
         seg_ids = data_dict.pop("seg_ids", None)
         seg_pixel_values = data_dict.pop("seg_pixel_values", None)
         seg_image_embeddings = data_dict.pop("seg_image_embeddings", None)
+        #print(f"🔍 _forward中获取的seg_image_embeddings: {[feat.shape for feat in seg_image_embeddings] if seg_image_embeddings is not None else None}")
         task_names, image_size, scaled_size, mask_labels, class_labels = self._get_attrs_from_data_samples(
             data_samples,
             [
@@ -535,9 +556,10 @@ class XSamModel(BaseModel):
             **kwargs,
         )
         task_names = task_names if task_names is not None else ["genseg"]
-        assert (
-            len(set(task_names)) == 1 and task_names[0] in DEFAULT_TASKS
-        ), f"Task name {task_names} is not in {DEFAULT_TASKS}"
+        # Allow mixed tasks in batch for multi-task training
+        assert all(
+            task_name in DEFAULT_TASKS for task_name in set(task_names)
+        ), f"Task names {set(task_names)} are not all in {DEFAULT_TASKS}"
 
         seg_embeds = None
         cond_embeds = None
@@ -591,6 +613,7 @@ class XSamModel(BaseModel):
             if seg_embeds is not None and seg_embeds.shape[1] != 1:
                 seg_outputs = None
             else:
+                #print(f"🔍 _forward中传递给segmentor的image_embeddings: {[feat.shape for feat in seg_image_embeddings] if seg_image_embeddings is not None else None}")
                 seg_outputs = self.segmentor(
                     pixel_values=seg_pixel_values,
                     image_embeddings=seg_image_embeddings,
@@ -636,9 +659,10 @@ class XSamModel(BaseModel):
             **kwargs,
         )
         task_names = task_names if task_names is not None else ["genseg"]
-        assert (
-            len(task_names) == 1 and task_names[0] in DEFAULT_TASKS
-        ), f"Task name {task_names} is not in {DEFAULT_TASKS}"
+        # Allow mixed tasks in batch for multi-task training
+        assert all(
+            task_name in DEFAULT_TASKS for task_name in set(task_names)
+        ), f"Task names {set(task_names)} are not all in {DEFAULT_TASKS}"
 
         generation_config = kwargs.pop("generation_config", None)
         stopping_criteria = kwargs.pop("stopping_criteria", None)

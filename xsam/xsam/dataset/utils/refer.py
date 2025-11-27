@@ -54,6 +54,8 @@ class REFER:
             return osp.join(data_root, "images/train2014")
         elif dataset == "refclef":
             return osp.join(data_root, "images/saiapr_tc-12")
+        elif dataset == "remotesam":
+            return osp.join(data_root, "images/remotesam_images")
         else:
             raise ValueError(f"No refer dataset is called [{dataset}]")
 

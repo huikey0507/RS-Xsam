@@ -110,16 +110,41 @@ def colormap(rgb=False, maximum=255):
     return c
 
 
-def random_color(rgb=False, maximum=255):
+def random_color(rgb=False, maximum=255, avoid_gray=True, avoid_red=False):
     """
     Args:
         rgb (bool): whether to return RGB colors or BGR colors.
         maximum (int): either 255 or 1
+        avoid_gray (bool): if True, avoid gray/white colors
+        avoid_red (bool): if True, avoid red colors
 
     Returns:
         ndarray: a vector of 3 numbers
     """
-    idx = np.random.randint(0, len(_COLORS))
+    # Filter out gray/white colors (where R≈G≈B) and red colors
+    valid_indices = list(range(len(_COLORS)))
+    
+    if avoid_gray:
+        # Remove colors where all channels are similar (gray/white)
+        valid_indices = [
+            i for i in valid_indices
+            if not (abs(_COLORS[i][0] - _COLORS[i][1]) < 0.1 and 
+                   abs(_COLORS[i][1] - _COLORS[i][2]) < 0.1 and
+                   abs(_COLORS[i][0] - _COLORS[i][2]) < 0.1)
+        ]
+    
+    if avoid_red:
+        # Remove pure red colors (high R, low G and B)
+        valid_indices = [
+            i for i in valid_indices
+            if not (_COLORS[i][0] > 0.8 and _COLORS[i][1] < 0.3 and _COLORS[i][2] < 0.3)
+        ]
+    
+    # If no valid colors, fall back to all colors
+    if len(valid_indices) == 0:
+        valid_indices = list(range(len(_COLORS)))
+    
+    idx = np.random.choice(valid_indices)
     ret = _COLORS[idx] * maximum
     if not rgb:
         ret = ret[::-1]

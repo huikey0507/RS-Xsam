@@ -198,6 +198,14 @@ do
     export CODE_DIR="$code_dir/"
     echo -e "$log_format code_dir: $code_dir"
     
+    # Convert config_file to absolute path if it's relative
+    if [[ "$config_file" != /* ]]; then
+        # If relative path, make it absolute from root_dir
+        config_file_abs="$(realpath $root_dir/$config_file)"
+    else
+        config_file_abs="$config_file"
+    fi
+    
     # mode: train
     trained_flag=0
     if [ $mode = "train" ]; then
@@ -205,9 +213,8 @@ do
         PYTHONPATH="$(realpath $code_dir)":$PYTHONPATH OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
             torchrun --master_addr=$master_addr --master_port=$master_port --nproc_per_node=$gpu_per_node \
             $code_dir/xsam/tools/train.py \
-            $config_file \
+            $config_file_abs \
             --work-dir $work_dir \
-            --resume auto \
             --launcher pytorch \
             --deepspeed deepspeed_zero2 \
             --seed 1024 | { [ $node_rank = "0" ] && tee $work_dir/${mode}-${time}.log || cat; }
@@ -223,7 +230,7 @@ do
         PYTHONPATH="$(realpath $code_dir)":$PYTHONPATH OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
             torchrun --master_addr=$master_addr --master_port=$master_port --nproc_per_node=$gpu_per_node \
             $code_dir/xsam/tools/eval.py \
-            $config_file \
+            $config_file_abs \
             --launcher pytorch \
             --work-dir $work_dir \
             --seed 0 \
@@ -235,7 +242,7 @@ do
             echo -e "$log_format Converting $model_name to HF format."
             PYTHONPATH="$(realpath $code_dir)":$PYTHONPATH \
                 python $code_dir/xsam/tools/model_tools/pth_to_hf.py \
-                $code_dir/$config_file \
+                $config_file_abs \
                 $work_dir
         fi
         # Remove existing target and create/refresh symlink safely
@@ -261,7 +268,7 @@ do
         echo -e "$log_format Visualizing $model_name."
         PYTHONPATH="$(realpath $code_dir)":$PYTHONPATH OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
             python $code_dir/xsam/tools/visualize.py \
-            $config_file \
+            $config_file_abs \
             --work-dir $work_dir \
             --seed 0 \
             --pth_model latest | { [ $node_rank = "0" ] && tee $work_dir/${mode}-${time}.log || cat; }
@@ -272,7 +279,7 @@ do
         mkdir -p "$work_dir/app_logs"
         PYTHONPATH="$(realpath $code_dir)":$PYTHONPATH OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
             python $code_dir/xsam/demo/app.py \
-            $config_file \
+            $config_file_abs \
             --work-dir $work_dir \
             --log-dir $work_dir/app_logs \
             --pth_model latest \

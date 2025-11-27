@@ -52,6 +52,12 @@ def calculate_iou(output, target, C, ignore_index=255):
     assert output.ndim in [1, 2, 3]
     assert output.shape == target.shape
 
+    # Convert to int32 to avoid overflow (ignore_index=255 can't fit in int8)
+    if output.dtype == np.int8 or output.dtype == np.uint8:
+        output = output.astype(np.int32)
+    if target.dtype == np.int8 or target.dtype == np.uint8:
+        target = target.astype(np.int32)
+
     # Flatten arrays
     output = output.flatten()
     target = target.flatten()

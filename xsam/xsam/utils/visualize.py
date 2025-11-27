@@ -1,7 +1,9 @@
 # Copyright (c) Facebook, Inc. and its affiliates.
 import colorsys
+import json
 import logging
 import math
+import os.path as osp
 from enum import Enum, unique
 from typing import Optional
 
@@ -232,7 +234,7 @@ def _create_text_labels(classes, scores, class_names, is_crowd=None):
     Args:
         classes (list[int] or None):
         scores (list[float] or None):
-        class_names (list[str] or None):
+        class_names (list[str] or dict[int, str] or None): Can be a list or dict mapping category_id to name
         is_crowd (list[bool] or None):
 
     Returns:
@@ -241,7 +243,13 @@ def _create_text_labels(classes, scores, class_names, is_crowd=None):
     labels = None
     if classes is not None:
         if class_names is not None and len(class_names) > 0:
-            labels = [class_names[i] for i in classes]
+            # Support both list and dict formats for class_names
+            if isinstance(class_names, dict):
+                # If it's a dict, use get() to handle missing keys
+                labels = [class_names.get(i, f"category_{i}") for i in classes]
+            else:
+                # If it's a list, use index access
+                labels = [class_names[i] if i < len(class_names) else f"category_{i}" for i in classes]
         else:
             labels = [str(i) for i in classes]
     if scores is not None:
@@ -352,6 +360,147 @@ class Visualizer:
     designed to be used for real-time applications.
     """
 
+    def _load_category_names_from_json(self):
+        """Load category names directly from JSON file if available."""
+        if not hasattr(self, '_category_id_to_name_cache'):
+            self._category_id_to_name_cache = {}
+            try:
+                # Try multiple possible JSON file paths
+                json_paths_to_try = []
+                
+                # 1. Try gt_json from metadata (for panoptic datasets, this is set to self.data_path which is the original JSON)
+                if hasattr(self.metadata, "gt_json") and self.metadata.gt_json:
+                    json_paths_to_try.append(self.metadata.gt_json)
+                
+                # 2. Try data_path from metadata (if available)
+                if hasattr(self.metadata, "data_path") and self.metadata.data_path:
+                    if self.metadata.data_path not in json_paths_to_try:
+                        json_paths_to_try.append(self.metadata.data_path)
+                
+                # 3. Try common SOTA dataset paths (absolute and relative)
+                sota_paths = [
+                    "/mnt_llm_A100_V1/shui/LAE/X-SAM/X-SAM/datas/sota/val_annotations.json",
+                    "/mnt_llm_A100_V1/shui/LAE/X-SAM/X-SAM/datas/sota/train_annotations.json",
+                    "./datas/sota/val_annotations.json",
+                    "./datas/sota/train_annotations.json",
+                    "datas/sota/val_annotations.json",
+                    "datas/sota/train_annotations.json",
+                ]
+                for path in sota_paths:
+                    if path not in json_paths_to_try:
+                        json_paths_to_try.append(path)
+                
+                # 4. If gt_json is a temp file, try to find original JSON in parent directories
+                if hasattr(self.metadata, "gt_json") and self.metadata.gt_json:
+                    gt_json_dir = osp.dirname(self.metadata.gt_json)
+                    # Common names for annotation files
+                    for name in ["val_annotations.json", "train_annotations.json", "annotations.json", "panoptic_annotations.json"]:
+                        potential_path = osp.join(gt_json_dir, name)
+                        if potential_path not in json_paths_to_try:
+                            json_paths_to_try.append(potential_path)
+                    # Try going up directories to find datas/sota/
+                    current_dir = gt_json_dir
+                    for _ in range(5):  # Try up to 5 levels up
+                        parent_dir = osp.dirname(current_dir)
+                        if parent_dir == current_dir:  # Reached root
+                            break
+                        sota_dir = osp.join(parent_dir, "datas", "sota")
+                        for name in ["val_annotations.json", "train_annotations.json"]:
+                            potential_path = osp.join(sota_dir, name)
+                            if potential_path not in json_paths_to_try:
+                                json_paths_to_try.append(potential_path)
+                        current_dir = parent_dir
+                
+                # Try each path until we find one with categories
+                loaded_from = None
+                for json_path in json_paths_to_try:
+                    if json_path and osp.exists(json_path):
+                        try:
+                            with open(json_path, 'r', encoding='utf-8') as f:
+                                coco_data = json.load(f)
+                                if "categories" in coco_data and len(coco_data["categories"]) > 0:
+                                    for cat in coco_data["categories"]:
+                                        cat_id = cat.get("id")
+                                        cat_name = cat.get("name")
+                                        if cat_id is not None and cat_name:
+                                            self._category_id_to_name_cache[cat_id] = cat_name
+                                    # If we found categories, we're done
+                                    if len(self._category_id_to_name_cache) > 0:
+                                        loaded_from = json_path
+                                        logger.info(f"Loaded {len(self._category_id_to_name_cache)} category names from {json_path}")
+                                        break
+                        except (json.JSONDecodeError, IOError, OSError) as e:
+                            # Continue to next path
+                            continue
+                
+                if not loaded_from and len(self._category_id_to_name_cache) == 0:
+                    logger.warning(f"Could not load category names from JSON. Tried paths: {json_paths_to_try[:5]}...")
+            except Exception as e:
+                logger.warning(f"Failed to load category names from JSON: {e}")
+        return self._category_id_to_name_cache
+    
+    def _get_category_name(self, category_id):
+        """Get category name by category_id, trying multiple sources.
+        
+        Note: category_id from panoptic segmentation is typically dataset_id (original ID from JSON),
+        not contiguous_id. So we should prioritize dataset_classes lookup.
+        """
+        # 1. First try dataset_classes (maps dataset_id to name) - this is the most direct mapping
+        # category_id from panoptic prediction is usually dataset_id (original ID from JSON)
+        try:
+            if hasattr(self.metadata, "dataset_classes") and self.metadata.dataset_classes:
+                if isinstance(self.metadata.dataset_classes, dict):
+                    # Direct lookup: category_id is likely dataset_id
+                    name = self.metadata.dataset_classes.get(category_id, None)
+                    if name:
+                        return name
+                    # If not found, try reverse lookup (in case category_id is contiguous_id)
+                    if hasattr(self.metadata, "dataset_id_to_contiguous_id"):
+                        for dataset_id, cont_id in self.metadata.dataset_id_to_contiguous_id.items():
+                            if cont_id == category_id:
+                                name = self.metadata.dataset_classes.get(dataset_id, None)
+                                if name:
+                                    return name
+                                break
+        except (AttributeError, KeyError, IndexError, TypeError) as e:
+            logger.debug(f"Error accessing dataset_classes: {e}")
+        
+        # 2. Try loading directly from JSON file (most reliable for original dataset_id)
+        json_categories = self._load_category_names_from_json()
+        if category_id in json_categories:
+            return json_categories[category_id]
+        
+        # 3. Try thing_classes or stuff_classes (maps contiguous_id to name)
+        # These are fallbacks in case category_id is actually contiguous_id
+        try:
+            if hasattr(self.metadata, "thing_classes") and self.metadata.thing_classes:
+                thing_classes = self.metadata.thing_classes
+                if isinstance(thing_classes, dict):
+                    name = thing_classes.get(category_id, None)
+                    if name:
+                        return name
+                elif isinstance(thing_classes, (list, tuple)) and category_id < len(thing_classes):
+                    return thing_classes[category_id]
+        except (AttributeError, KeyError, IndexError, TypeError):
+            pass
+        
+        try:
+            if hasattr(self.metadata, "stuff_classes") and self.metadata.stuff_classes:
+                stuff_classes = self.metadata.stuff_classes
+                if isinstance(stuff_classes, dict):
+                    name = stuff_classes.get(category_id, None)
+                    if name:
+                        return name
+                elif isinstance(stuff_classes, (list, tuple)) and category_id < len(stuff_classes):
+                    return stuff_classes[category_id]
+        except (AttributeError, KeyError, IndexError, TypeError):
+            pass
+        
+        # Final fallback - log warning for debugging
+        logger.debug(f"Could not find category name for category_id={category_id}. "
+                     f"dataset_classes keys: {list(self.metadata.dataset_classes.keys())[:10] if hasattr(self.metadata, 'dataset_classes') and isinstance(self.metadata.dataset_classes, dict) else 'N/A'}")
+        return f"category_{category_id}"
+
     # TODO implement a fast, rasterized version using OpenCV
 
     def __init__(self, metadata=None, scale=1.0, instance_mode=ColorMode.SEGMENTATION, font_size_scale=1.0, **kwargs):
@@ -448,7 +597,7 @@ class Visualizer:
     def draw_ov_seg(self, data_name, **kwargs):
         return self.draw_gen_seg(data_name, **kwargs)
 
-    def draw_pan_seg(self, segmentation, segments_info, area_threshold=None, alpha=0.7, **kwargs):
+    def draw_pan_seg(self, segmentation, segments_info, area_threshold=None, alpha=0.3, **kwargs):
         """
         Draw panoptic prediction annotations or results.
 
@@ -471,14 +620,69 @@ class Visualizer:
             self.aux_output.reset_image(self._create_grayscale_image(self.aux_img, pred.non_empty_mask()))
 
         # draw mask for all semantic segments first i.e. "stuff"
+        # Group stuff by category to ensure same color for same category
+        stuff_category_to_color = {}
         for mask, sinfo in pred.semantic_masks():
             category_idx = sinfo["category_id"]
-            try:
-                mask_color = [x / 255 for x in self.metadata.stuff_colors[category_idx]]
-            except AttributeError:
-                mask_color = None
+            
+            # Get color for this category (use cached if available)
+            if category_idx not in stuff_category_to_color:
+                try:
+                    # stuff_colors might be a dict or list
+                    if isinstance(self.metadata.stuff_colors, dict):
+                        color_tuple = self.metadata.stuff_colors.get(category_idx, None)
+                        if color_tuple is not None:
+                            stuff_category_to_color[category_idx] = [x / 255 for x in color_tuple]
+                        else:
+                            # Fallback: use fixed color based on category_id
+                            np.random.seed(category_idx + 10000)  # Offset to avoid conflict with thing colors
+                            # Check if this is grass category and avoid red
+                            category_name = self._get_category_name(category_idx).lower()
+                            avoid_red = "grass" in category_name
+                            stuff_category_to_color[category_idx] = random_color(rgb=True, maximum=1, avoid_gray=True, avoid_red=avoid_red)
+                    else:
+                        # If it's a list, use index access
+                        if category_idx < len(self.metadata.stuff_colors):
+                            color_tuple = self.metadata.stuff_colors[category_idx]
+                            color_rgb = [x / 255 for x in color_tuple]
+                            # Check if color is gray/white or red, and if category is grass
+                            category_name = self._get_category_name(category_idx).lower()
+                            is_gray = abs(color_rgb[0] - color_rgb[1]) < 0.1 and abs(color_rgb[1] - color_rgb[2]) < 0.1
+                            is_red = color_rgb[0] > 0.8 and color_rgb[1] < 0.3 and color_rgb[2] < 0.3
+                            is_grass = "grass" in category_name
+                            
+                            if is_gray or (is_red and is_grass):
+                                # Regenerate color for grass (avoid red) or gray colors
+                                np.random.seed(category_idx + 10000)
+                                stuff_category_to_color[category_idx] = random_color(rgb=True, maximum=1, avoid_gray=True, avoid_red=is_grass)
+                            else:
+                                stuff_category_to_color[category_idx] = color_rgb
+                        else:
+                            np.random.seed(category_idx + 10000)
+                            category_name = self._get_category_name(category_idx).lower()
+                            avoid_red = "grass" in category_name
+                            stuff_category_to_color[category_idx] = random_color(rgb=True, maximum=1, avoid_gray=True, avoid_red=avoid_red)
+                except (AttributeError, KeyError, IndexError, TypeError):
+                    # Fallback: use fixed color based on category_id
+                    np.random.seed(category_idx + 10000)
+                    try:
+                        category_name = self._get_category_name(category_idx).lower()
+                        avoid_red = "grass" in category_name
+                    except:
+                        avoid_red = False
+                    stuff_category_to_color[category_idx] = random_color(rgb=True, maximum=1, avoid_gray=True, avoid_red=avoid_red)
+            
+            mask_color = stuff_category_to_color[category_idx]
 
-            text = self.metadata.stuff_classes[category_idx]
+            # Get category name using helper function
+            text = self._get_category_name(category_idx)
+            # Debug: log first few category lookups
+            if not hasattr(self, '_debug_logged_categories'):
+                self._debug_logged_categories = set()
+            if category_idx not in self._debug_logged_categories and len(self._debug_logged_categories) < 5:
+                self._debug_logged_categories.add(category_idx)
+                logger.info(f"DEBUG: category_idx={category_idx}, name={text}, "
+                           f"dataset_classes has key: {category_idx in (self.metadata.dataset_classes if hasattr(self.metadata, 'dataset_classes') and isinstance(self.metadata.dataset_classes, dict) else {})}")
             self.draw_binary_mask(
                 mask,
                 color=mask_color,
@@ -495,19 +699,98 @@ class Visualizer:
         masks, sinfo = list(zip(*all_instances))
         category_ids = [x["category_id"] for x in sinfo]
 
-        try:
-            scores = [x["score"] for x in sinfo]
-        except KeyError:
-            scores = None
-        labels = _create_text_labels(
-            category_ids, scores, self.metadata.thing_classes, [x.get("iscrowd", 0) for x in sinfo]
-        )
+        # Don't show scores, only show category names
+        # Create labels without scores - only category names
+        labels = []
+        for cat_id in category_ids:
+            label = self._get_category_name(cat_id)
+            labels.append(label)
+            # Debug: log first few category lookups
+            if not hasattr(self, '_debug_logged_thing_categories'):
+                self._debug_logged_thing_categories = set()
+            if cat_id not in self._debug_logged_thing_categories and len(self._debug_logged_thing_categories) < 5:
+                self._debug_logged_thing_categories.add(cat_id)
+                logger.info(f"DEBUG: thing cat_id={cat_id}, name={label}, "
+                           f"dataset_classes has key: {cat_id in (self.metadata.dataset_classes if hasattr(self.metadata, 'dataset_classes') and isinstance(self.metadata.dataset_classes, dict) else {})}")
 
+        # Use same color for instances of the same category (no jittering)
+        # Group instances by category_id to assign same color
+        category_to_color = {}
         try:
-            colors = [self._jitter([x / 255 for x in self.metadata.thing_colors[c]]) for c in category_ids]
-        except AttributeError:
-            colors = None
-        self.overlay_instances(masks=masks, labels=labels, assigned_colors=colors, alpha=alpha)
+            for cat_id in set(category_ids):
+                # thing_colors might be a dict mapping category_id to color tuple
+                if isinstance(self.metadata.thing_colors, dict):
+                    color_tuple = self.metadata.thing_colors.get(cat_id, None)
+                    if color_tuple is not None:
+                        category_to_color[cat_id] = [x / 255 for x in color_tuple]
+                    else:
+                        # Fallback: use fixed color based on category_id
+                        np.random.seed(cat_id)  # Use category_id as seed for consistent colors
+                        try:
+                            category_name = self._get_category_name(cat_id).lower()
+                            avoid_red = "grass" in category_name
+                        except:
+                            avoid_red = False
+                        category_to_color[cat_id] = random_color(rgb=True, maximum=1, avoid_gray=True, avoid_red=avoid_red)
+                else:
+                    # If it's a list, use index access
+                    if cat_id < len(self.metadata.thing_colors):
+                        color_tuple = self.metadata.thing_colors[cat_id]
+                        color_rgb = [x / 255 for x in color_tuple]
+                        # Check if color is gray/white or red, and if category is grass
+                        try:
+                            category_name = self._get_category_name(cat_id).lower()
+                            is_gray = abs(color_rgb[0] - color_rgb[1]) < 0.1 and abs(color_rgb[1] - color_rgb[2]) < 0.1
+                            is_red = color_rgb[0] > 0.8 and color_rgb[1] < 0.3 and color_rgb[2] < 0.3
+                            is_grass = "grass" in category_name
+                            
+                            if is_gray or (is_red and is_grass):
+                                # Regenerate color for grass (avoid red) or gray colors
+                                np.random.seed(cat_id)
+                                category_to_color[cat_id] = random_color(rgb=True, maximum=1, avoid_gray=True, avoid_red=is_grass)
+                            else:
+                                category_to_color[cat_id] = color_rgb
+                        except:
+                            category_to_color[cat_id] = color_rgb
+                    else:
+                        np.random.seed(cat_id)  # Use category_id as seed for consistent colors
+                        try:
+                            category_name = self._get_category_name(cat_id).lower()
+                            avoid_red = "grass" in category_name
+                        except:
+                            avoid_red = False
+                        category_to_color[cat_id] = random_color(rgb=True, maximum=1, avoid_gray=True, avoid_red=avoid_red)
+        except (AttributeError, KeyError, IndexError, TypeError):
+            # If thing_colors not available, use fixed colors based on category_id (same category = same color)
+            for cat_id in set(category_ids):
+                if cat_id not in category_to_color:
+                    # Use category_id as seed to ensure same category always gets same color
+                    np.random.seed(cat_id)
+                    try:
+                        category_name = self._get_category_name(cat_id).lower()
+                        avoid_red = "grass" in category_name
+                    except:
+                        avoid_red = False
+                    category_to_color[cat_id] = random_color(rgb=True, maximum=1, avoid_gray=True, avoid_red=avoid_red)
+        
+        # Assign colors based on category (same category = same color)
+        colors = [category_to_color[cat_id] for cat_id in category_ids]
+        
+        # Draw each instance with its mask, label, color, and edge (outline)
+        for i, (mask, label, color, cat_id) in enumerate(zip(masks, labels, colors, category_ids)):
+            # Convert bool mask to uint8 for draw_binary_mask
+            binary_mask = mask.astype(np.uint8)
+            # Draw mask with edge color to show instance boundaries
+            # Use white or light color for edges to make boundaries visible
+            edge_color = _OFF_WHITE  # White edge for visibility
+            self.draw_binary_mask(
+                binary_mask,
+                color=color,
+                edge_color=edge_color,
+                text=label,
+                alpha=alpha,
+                area_threshold=0,
+            )
 
         return self.output
 
@@ -604,7 +887,7 @@ class Visualizer:
         )
         return self.output
 
-    def draw_ref_seg(self, segmentation, segments_info, phrases=[], area_threshold=None, alpha=0.8, **kwargs):
+    def draw_ref_seg(self, segmentation, segments_info, phrases=[], question=None, area_threshold=None, alpha=0.8, **kwargs):
         """
         Draw semantic segmentation predictions/labels.
 
@@ -613,19 +896,20 @@ class Visualizer:
                 Each value is the integer label of the pixel.
             area_threshold (int): segments with less than `area_threshold` are not drawn.
             alpha (float): the larger it is, the more opaque the segmentations are.
+            question (str): the question text to display below the image.
 
         Returns:
             output (VisImage): image object with visualizations.
         """
-        if len(phrases) == 0 or phrases is None:
+        if phrases is None or len(phrases) == 0:
             phrases = [""]
         if isinstance(segmentation, torch.Tensor):
             segmentation = segmentation.numpy()
         labels, areas = np.unique(segmentation, return_counts=True)
         sorted_idxs = np.argsort(-areas).tolist()
         labels = labels[sorted_idxs]
-        score = segments_info["score"]
-        text = f"{phrases[0]} {score:.2f}"
+        score = segments_info.get("score", 0.0)
+        text = f"{phrases[0]} {score:.2f}" if phrases[0] else f"Score: {score:.2f}"
         text = "\n".join(textwrap3.wrap(text, width=32))
         for label in filter(lambda l: l != self.metadata.get("ignore_label", 255), labels):
             binary_mask = (segmentation == label).astype(np.uint8)
@@ -637,6 +921,29 @@ class Visualizer:
                 alpha=alpha,
                 area_threshold=area_threshold,
             )
+        
+        # Display question text at the bottom of the image
+        if question:
+            # Wrap question text to fit image width (estimate characters per line based on image width)
+            # Assume ~10 pixels per character for fontsize 12
+            chars_per_line = max(40, int(self.output.width / 10))
+            wrapped_question = "\n".join(textwrap3.wrap(str(question), width=chars_per_line))
+            # Add text at the bottom of the image with better visibility
+            # Position: x at center, y near bottom (with some padding)
+            # Use transform to position relative to axes (0,0 is bottom-left, 1,1 is top-right)
+            self.output.ax.text(
+                0.5,  # x position: center (0.5 in normalized coordinates)
+                0.02,  # y position: near bottom (2% from bottom in normalized coordinates)
+                f"Question: {wrapped_question}",
+                fontsize=12,
+                color='yellow',  # Use yellow for better visibility
+                bbox=dict(boxstyle='round,pad=0.5', facecolor='black', alpha=0.8, edgecolor='white', linewidth=1.5),
+                ha='center',
+                va='bottom',
+                transform=self.output.ax.transAxes,  # Use axes coordinates (0-1)
+                family='monospace',  # Use monospace for better readability
+            )
+        
         return self.output
 
     def draw_gcg_seg(self, segmentation, segments_info, phrases=[], alpha=0.8, **kwargs):

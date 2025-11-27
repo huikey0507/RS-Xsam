@@ -1,15 +1,33 @@
 #!/usr/bin/env python
 
 import argparse
+import json
+import os
 import os.path as osp
 import re
+import sys
 import traceback
 import warnings
 from typing import Dict, Optional, Tuple
 
+# 添加项目根目录到Python路径
+# 获取当前文件的目录，然后向上找到项目根目录（包含xsam目录的目录）
+current_dir = osp.dirname(osp.abspath(__file__))
+# eval.py 在 xsam/xsam/tools/ 下，需要向上3级到项目根目录
+project_root = osp.dirname(osp.dirname(osp.dirname(current_dir)))
+# 添加项目根目录和xsam目录到Python路径
+if project_root not in sys.path:
+    sys.path.insert(0, project_root)
+# 同时添加xsam目录（因为xsam模块在xsam/xsam/下）
+xsam_dir = osp.join(project_root, "xsam")
+if xsam_dir not in sys.path:
+    sys.path.insert(0, xsam_dir)
+
+import numpy as np
 import torch
 from mmengine.config import Config, DictAction
 from mmengine.runner.utils import set_random_seed
+from PIL import Image
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
 from tqdm import tqdm
@@ -95,7 +113,9 @@ def process_batch(
     generation_config: Optional[GenerationConfig] = None,
     stop_criteria: Optional[StoppingCriteriaList] = None,
     mode: str = "tensor",
-) -> Tuple[bool, Optional[torch.Tensor]]:
+    save_llm_output: bool = False,
+    llm_outputs_list: Optional[list] = None,
+) -> Tuple[bool, Optional[torch.Tensor], Optional[str]]:
     """Process a single batch of data.
 
     Args:
@@ -105,9 +125,11 @@ def process_batch(
         generation_config: Generation configuration for LLM
         stop_criteria: Stopping criteria for LLM
         mode: Mode of the model
+        save_llm_output: Whether to save LLM output
+        llm_outputs_list: List to store LLM outputs
 
     Returns:
-        Tuple of (success status, segmentation outputs)
+        Tuple of (success status, segmentation outputs, llm_generation_output)
     """
     data_samples = data["data_samples"]
     image_files = data_samples.image_files
@@ -128,6 +150,7 @@ def process_batch(
 
     data_dict = data_dict_to_device(data_dict, device=model.device, dtype=model.dtype)
 
+    llm_generation_output = ""
     with torch.no_grad():
         llm_outputs, seg_outputs = model(
             data_dict,
@@ -140,30 +163,38 @@ def process_batch(
             do_loss=False,
         )
 
-    if seg_outputs is None:
-        llm_generation_output = ""
-        if llm_outputs is not None and hasattr(llm_outputs, "sequences"):
-            llm_generation_output = model.tokenizer.batch_decode(llm_outputs.sequences)
+    # Extract LLM generation output
+    if llm_outputs is not None and hasattr(llm_outputs, "sequences"):
+        llm_generation_output_list = model.tokenizer.batch_decode(llm_outputs.sequences)
+        llm_generation_output = llm_generation_output_list[0] if llm_generation_output_list else ""
+        
+        # Save LLM output if requested
+        if save_llm_output and llm_outputs_list is not None:
+            llm_outputs_list.append({
+                "image_file": image_files[0] if image_files else "",
+                "question": llm_question_input,
+                "answer": llm_generation_output,
+            })
 
+    if seg_outputs is None:
         print_log(
             rf"Failed to get segmentation outputs: {image_files}, "
             rf"llm question_input: {repr(llm_question_input)}, "
             rf"llm generation_output: {repr(llm_generation_output)}",
             logger="current",
         )
-        return False, None
+        return False, None, llm_generation_output
 
     if "gcg" in data_name and llm_outputs is not None and hasattr(llm_outputs, "sequences"):
-        llm_generation_output = model.tokenizer.batch_decode(llm_outputs.sequences)
         gcg_phrases = [
             get_gcg_phrases(output_ids, model.tokenizer, model.pstart_token_idx, model.pend_token_idx)
             for output_ids in llm_outputs.sequences
         ]
-        gcg_captions = [get_gcg_caption(output) for output in llm_generation_output]
+        gcg_captions = [get_gcg_caption(output) for output in llm_generation_output_list]
         for i, segmentation_output in enumerate(seg_outputs):
             segmentation_output.update({"gcg_phrases": gcg_phrases[i], "gcg_caption": gcg_captions[i]})
 
-    return True, seg_outputs
+    return True, seg_outputs, llm_generation_output
 
 
 def evaluate_dataset(
@@ -174,6 +205,10 @@ def evaluate_dataset(
     world_size: int,
     generation_config: Optional[GenerationConfig] = None,
     stop_criteria: Optional[StoppingCriteriaList] = None,
+    output_dir: Optional[str] = None,
+    visualizer: Optional[object] = None,
+    save_visualizations: bool = True,
+    max_vis_samples: Optional[int] = None,
 ) -> None:
     """Evaluate model on a single dataset."""
     data_name = evaluator.data_name
@@ -187,22 +222,258 @@ def evaluate_dataset(
         dataset, batch_size=1, num_workers=4, sampler=sampler, shuffle=False, collate_fn=xsam_collate_fn
     )
 
+    # Create directories for saving results
+    if output_dir is not None and rank == 0:
+        vis_dir = osp.join(output_dir, "visualizations", data_name)
+        llm_output_dir = osp.join(output_dir, "llm_outputs")
+        os.makedirs(vis_dir, exist_ok=True)
+        os.makedirs(llm_output_dir, exist_ok=True)
+
     # Evaluation loop
     failed_cnt = 0
     evaluator.reset()
+    llm_outputs_list = []
+    vis_count = 0
+    processed_count = 0  # Track total processed samples
+    
     print_log(f"Evaluating {data_name}...", logger="current")
+    if max_vis_samples is not None:
+        print_log(f"Will evaluate and visualize first {max_vis_samples} samples only (to save time)", logger="current")
+    else:
+        print_log(f"Will evaluate and visualize ALL samples in the test set", logger="current")
+    print_log(f"Will save visualizations: {save_visualizations}", logger="current")
 
-    for data in tqdm(dataloader, desc=f"Evaluating {data_name}", disable=rank != 0):
-        success, seg_outputs = process_batch(model, data, data_name, metadata, generation_config, stop_criteria, mode)
+    for batch_idx, data in enumerate(tqdm(dataloader, desc=f"Evaluating {data_name}", disable=rank != 0)):
+        # Check before processing to avoid unnecessary work (only if max_vis_samples is set)
+        if max_vis_samples is not None and processed_count >= max_vis_samples:
+            print_log(f"Reached max_vis_samples ({max_vis_samples}), stopping evaluation", logger="current")
+            break
+            
+        success, seg_outputs, llm_output = process_batch(
+            model, data, data_name, metadata, generation_config, stop_criteria, mode,
+            save_llm_output=True, llm_outputs_list=llm_outputs_list
+        )
         if not success:
             failed_cnt += 1
             continue
 
         image_infos = data["data_samples"].metainfo["image_infos"]
+        # Count actual number of samples in this batch
+        num_samples_in_batch = len(image_infos) if isinstance(image_infos, list) else 1
+        
+        # Check if adding this batch would exceed the limit (only if max_vis_samples is set)
+        if max_vis_samples is not None and processed_count + num_samples_in_batch > max_vis_samples:
+            # Only process the samples that fit within the limit
+            remaining = max_vis_samples - processed_count
+            if remaining > 0:
+                image_infos = image_infos[:remaining]
+                if isinstance(seg_outputs, list):
+                    seg_outputs = seg_outputs[:remaining]
+                evaluator.process(image_infos, seg_outputs)
+                processed_count += remaining
+            break
+        
         evaluator.process(image_infos, seg_outputs)
+        processed_count += num_samples_in_batch
 
+        # Save visualizations and print LLM outputs
+        if rank == 0 and save_visualizations and (max_vis_samples is None or vis_count < max_vis_samples) and seg_outputs is not None:
+            try:
+                # Print LLM output
+                if llm_output:
+                    print_log(f"\n{'='*80}", logger="current")
+                    print_log(f"Sample {batch_idx + 1} - {data_name}", logger="current")
+                    print_log(f"Image: {image_infos[0].get('file_name', 'unknown')}", logger="current")
+                    print_log(f"LLM Question: {llm_outputs_list[-1]['question']}", logger="current")
+                    print_log(f"LLM Answer: {llm_output}", logger="current")
+                    print_log(f"{'='*80}\n", logger="current")
+
+                # Debug: Check conditions for visualization
+                if batch_idx < 3:  # Only log first 3 samples to avoid too much output
+                    print_log(f"DEBUG: batch_idx={batch_idx}, visualizer={visualizer is not None}, seg_outputs_len={len(seg_outputs) if seg_outputs else 0}", logger="current")
+                    if hasattr(dataset, "image_folder"):
+                        print_log(f"DEBUG: dataset.image_folder={dataset.image_folder}", logger="current")
+                    else:
+                        print_log(f"DEBUG: dataset does not have image_folder attribute", logger="current")
+
+                # Save visualization if visualizer is available
+                if visualizer is not None and len(seg_outputs) > 0:
+                    try:
+                        # Get original image
+                        # First try to get full path from image_infos
+                        image_file = image_infos[0].get("file_name", "")
+                        
+                        # If image_file is just a filename (not a full path), combine with dataset.image_folder
+                        if image_file and not osp.isabs(image_file) and hasattr(dataset, "image_folder") and dataset.image_folder:
+                            image_file = osp.join(dataset.image_folder, image_file)
+                        
+                        if batch_idx < 3:
+                            print_log(f"DEBUG: image_file from image_infos: {image_file}, exists: {osp.exists(image_file) if image_file else False}", logger="current")
+                        
+                        if image_file and osp.exists(image_file):
+                            sample_image = np.array(Image.open(image_file).convert("RGB"))
+                        else:
+                            # Try to get from data_samples
+                            if hasattr(data["data_samples"], "image_files") and data["data_samples"].image_files:
+                                image_file = data["data_samples"].image_files[0]
+                                # If it's a relative path, combine with dataset.image_folder
+                                if image_file and not osp.isabs(image_file) and hasattr(dataset, "image_folder") and dataset.image_folder:
+                                    image_file = osp.join(dataset.image_folder, image_file)
+                                if batch_idx < 3:
+                                    print_log(f"DEBUG: image_file from data_samples: {image_file}, exists: {osp.exists(image_file) if image_file else False}", logger="current")
+                                if osp.exists(image_file):
+                                    sample_image = np.array(Image.open(image_file).convert("RGB"))
+                                else:
+                                    sample_image = None
+                            else:
+                                sample_image = None
+                        
+                        if batch_idx < 3:
+                            print_log(f"DEBUG: sample_image is None: {sample_image is None}", logger="current")
+
+                        if sample_image is not None and len(seg_outputs) > 0:
+                            # Prepare visualization output
+                            vis_output_file = osp.join(vis_dir, f"sample_{batch_idx:05d}.png")
+                            
+                            # Get the first segmentation output
+                            seg_output = seg_outputs[0]
+                            
+                            # Convert to dict if it's an object
+                            if isinstance(seg_output, dict):
+                                vis_kwargs = seg_output.copy()
+                            elif hasattr(seg_output, "__dict__"):
+                                vis_kwargs = seg_output.__dict__.copy()
+                            elif hasattr(seg_output, "to_dict"):
+                                vis_kwargs = seg_output.to_dict()
+                            else:
+                                vis_kwargs = {}
+                            
+                            if batch_idx < 3:
+                                print_log(f"DEBUG: seg_output type: {type(seg_output)}, vis_kwargs keys: {list(vis_kwargs.keys())}", logger="current")
+                            
+                            # Get phrases if available, default to empty list if None
+                            phrases = vis_kwargs.get("gcg_phrases", None)
+                            if phrases is None:
+                                phrases = []
+                            
+                            # Ensure segments_info has 'isthing' key for each segment
+                            # _PanopticPrediction.semantic_masks() and instance_masks() require 'isthing' key
+                            if "segments_info" in vis_kwargs and isinstance(vis_kwargs["segments_info"], list):
+                                segments_info = vis_kwargs["segments_info"]
+                                # Check if metadata has thing_dataset_id_to_contiguous_id
+                                thing_contiguous_ids = set()
+                                if metadata is not None and hasattr(metadata, "thing_dataset_id_to_contiguous_id"):
+                                    thing_contiguous_ids = set(metadata.thing_dataset_id_to_contiguous_id.values())
+                                
+                                # Ensure each segment info dict has 'isthing' key
+                                for seg_info in segments_info:
+                                    if isinstance(seg_info, dict) and "isthing" not in seg_info:
+                                        # Try to determine isthing from category_id
+                                        category_id = seg_info.get("category_id", None)
+                                        if category_id is not None and thing_contiguous_ids:
+                                            seg_info["isthing"] = category_id in thing_contiguous_ids
+                                        else:
+                                            # Default to False (stuff) if cannot determine
+                                            seg_info["isthing"] = False
+                            
+                            # Ensure segmentation is torch.Tensor (visualizer expects tensor, not numpy array)
+                            # _PanopticPrediction.__init__ calls torch.unique(segmentation) which requires a Tensor
+                            if "segmentation" in vis_kwargs:
+                                seg = vis_kwargs["segmentation"]
+                                # Convert to tensor if needed
+                                if isinstance(seg, np.ndarray):
+                                    # Convert numpy array to tensor, ensuring correct dtype for segmentation masks
+                                    seg_tensor = torch.from_numpy(seg.copy()).cpu()  # Use .copy() to avoid memory sharing issues
+                                    # Ensure integer dtype for segmentation masks
+                                    if seg_tensor.dtype not in (torch.int32, torch.int64, torch.long):
+                                        seg_tensor = seg_tensor.long()
+                                    vis_kwargs["segmentation"] = seg_tensor
+                                elif torch.is_tensor(seg):
+                                    # Ensure it's on CPU and has correct dtype
+                                    seg_tensor = seg.cpu()
+                                    if seg_tensor.dtype not in (torch.int32, torch.int64, torch.long):
+                                        seg_tensor = seg_tensor.long()
+                                    vis_kwargs["segmentation"] = seg_tensor
+                                else:
+                                    # Convert other types to tensor
+                                    seg_tensor = torch.tensor(seg, dtype=torch.long).cpu()
+                                    vis_kwargs["segmentation"] = seg_tensor
+                                
+                                if batch_idx < 3:
+                                    print_log(f"DEBUG: segmentation type: {type(vis_kwargs['segmentation'])}, shape: {vis_kwargs['segmentation'].shape}, dtype: {vis_kwargs['segmentation'].dtype}, is_tensor: {torch.is_tensor(vis_kwargs['segmentation'])}", logger="current")
+                            
+                            # Remove non-visualization keys
+                            vis_kwargs.pop("gcg_phrases", None)
+                            vis_kwargs.pop("gcg_caption", None)
+                            
+                            if batch_idx < 3:
+                                print_log(f"DEBUG: About to call draw_predictions, output_file: {vis_output_file}", logger="current")
+                            
+                            # Get question text for refseg tasks from image_infos
+                            question = None
+                            if "refseg" in data_name or "reaseg" in data_name:
+                                # Get question from image_infos (phrases or sampled_sents)
+                                if image_infos and len(image_infos) > 0:
+                                    img_info = image_infos[0]
+                                    # Try to get phrases or sampled_sents from image_info
+                                    if "phrases" in img_info and img_info["phrases"]:
+                                        # phrases might be a list, get the first one
+                                        phrases_list = img_info["phrases"]
+                                        if isinstance(phrases_list, list) and len(phrases_list) > 0:
+                                            question = phrases_list[0]
+                                        elif isinstance(phrases_list, str):
+                                            question = phrases_list
+                                    elif "sampled_sents" in img_info and img_info["sampled_sents"]:
+                                        # sampled_sents might be a list, get the first one
+                                        sents_list = img_info["sampled_sents"]
+                                        if isinstance(sents_list, list) and len(sents_list) > 0:
+                                            question = sents_list[0]
+                                        elif isinstance(sents_list, str):
+                                            question = sents_list
+                                if batch_idx < 3:
+                                    print_log(f"DEBUG: refseg question from image_infos: {question}", logger="current")
+                            
+                            # Draw predictions
+                            try:
+                                visualizer.draw_predictions(
+                                    sample_image,
+                                    data_name=data_name,
+                                    output_file=vis_output_file,
+                                    phrases=phrases,
+                                    question=question,
+                                    **vis_kwargs,
+                                )
+                                vis_count += 1
+                                if batch_idx < 3 or vis_count % 10 == 0:
+                                    print_log(f"Successfully saved visualization {vis_count} to {vis_output_file}", logger="current")
+                            except Exception as vis_e:
+                                print_log(f"Error in draw_predictions for sample {batch_idx}: {vis_e}", logger="current")
+                                print_log(f"  seg_output keys: {list(vis_kwargs.keys())}", logger="current")
+                                import traceback
+                                print_log(f"  Traceback: {traceback.format_exc()}", logger="current")
+                        else:
+                            if batch_idx < 3:
+                                if sample_image is None:
+                                    print_log(f"DEBUG: Skipping visualization - sample_image is None", logger="current")
+                                if len(seg_outputs) == 0:
+                                    print_log(f"DEBUG: Skipping visualization - seg_outputs is empty", logger="current")
+                    except Exception as e:
+                        print_log(f"Error saving visualization for sample {batch_idx}: {e}", logger="current")
+            except Exception as e:
+                print_log(f"Error processing visualization for sample {batch_idx}: {e}", logger="current")
+
+    # Save LLM outputs to JSON file
+    if rank == 0 and output_dir is not None and llm_outputs_list:
+        llm_output_file = osp.join(llm_output_dir, f"{data_name}_llm_outputs.json")
+        with open(llm_output_file, "w", encoding="utf-8") as f:
+            json.dump(llm_outputs_list, f, indent=2, ensure_ascii=False)
+        print_log(f"Saved {len(llm_outputs_list)} LLM outputs to {llm_output_file}", logger="current")
+
+    print_log(f"Processed {processed_count} samples for {data_name}", logger="current")
     print_log(f"Failed number of {data_name}: {failed_cnt}", logger="current")
     print_log(f"Evaluating {data_name} done!", logger="current")
+    if rank == 0 and save_visualizations:
+        print_log(f"Saved {vis_count} visualizations to {vis_dir}", logger="current")
     evaluator.evaluate()
 
 
@@ -240,6 +511,25 @@ def main():
         else:
             args.pth_model = find_latest_checkpoint(args.work_dir)
         print_log(f"Found latest checkpoint: {args.pth_model}", logger="current")
+    
+    # Handle DeepSpeed checkpoint directory (iter_*.pth)
+    if args.pth_model and osp.isdir(args.pth_model):
+        # Check if it's a DeepSpeed checkpoint directory
+        model_states_file = osp.join(args.pth_model, "mp_rank_00_model_states.pt")
+        pytorch_model_file = osp.join(args.pth_model, "pytorch_model.bin")
+        
+        if osp.exists(model_states_file):
+            # Use the model states file for DeepSpeed checkpoints
+            args.pth_model = model_states_file
+            print_log(f"Detected DeepSpeed checkpoint, using: {args.pth_model}", logger="current")
+        elif osp.exists(pytorch_model_file):
+            # Use pytorch_model.bin if it exists in the directory
+            args.pth_model = pytorch_model_file
+            print_log(f"Using pytorch_model.bin from checkpoint directory: {args.pth_model}", logger="current")
+        else:
+            # Try to use the directory itself (guess_load_checkpoint might handle it)
+            print_log(f"Using checkpoint directory: {args.pth_model}", logger="current")
+            print_log("Note: If loading fails, try specifying the full path to mp_rank_00_model_states.pt", logger="current")
 
     # Build and setup model
     model = BUILDER.build(cfg.model)
@@ -253,11 +543,24 @@ def main():
     load_checkpoint(model, args.pth_model)
     stop_criteria, generation_config = setup_model_config(model, cfg)
 
+    # Setup visualizer if available in config
+    visualizer = None
+    if hasattr(cfg, "visualizer") and cfg.visualizer is not None:
+        try:
+            from xsam.utils.visualize import Visualizer
+            visualizer = BUILDER.build(cfg.visualizer)
+            print_log("Visualizer initialized successfully", logger="current")
+        except Exception as e:
+            print_log(f"Warning: Could not initialize visualizer: {e}", logger="current")
+            visualizer = None
+
     # Evaluate on all datasets
     assert len(cfg.val_datasets) == len(
         cfg.val_evaluators
     ), f"len(cfg.val_datasets) = {len(cfg.val_datasets)}, len(cfg.val_evaluators) = {len(cfg.val_evaluators)}"
     print_log(f"Evaluating {len(cfg.val_datasets)} datasets...", logger="current")
+    print_log(f"Results will be saved to: {args.work_dir}", logger="current")
+    
     for dataset_cfg, evaluator_cfg in zip(cfg.val_datasets, cfg.val_evaluators):
         dataset = BUILDER.build(dataset_cfg)
         model.postprocess_fn = dataset.postprocess_fn
@@ -267,10 +570,24 @@ def main():
         evaluator.output_dir = osp.join(args.work_dir, "pred_data", evaluator.data_name)
 
         try:
-            evaluate_dataset(model, dataset, evaluator, rank, world_size, generation_config, stop_criteria)
+            evaluate_dataset(
+                model, dataset, evaluator, rank, world_size, generation_config, stop_criteria,
+                output_dir=args.work_dir,
+                visualizer=visualizer,
+                save_visualizations=True,
+                max_vis_samples=None,  # Process all samples in the test set
+            )
         except Exception as e:
             print_log(f"Error evaluating {evaluator.data_name}: {e}\n{traceback.format_exc()}", logger="current")
             continue
+    
+    print_log(f"\n{'='*80}", logger="current")
+    print_log("Evaluation completed!", logger="current")
+    print_log(f"Results saved to: {args.work_dir}", logger="current")
+    print_log(f"  - Predictions: {args.work_dir}/pred_data/", logger="current")
+    print_log(f"  - Visualizations: {args.work_dir}/visualizations/", logger="current")
+    print_log(f"  - LLM Outputs: {args.work_dir}/llm_outputs/", logger="current")
+    print_log(f"{'='*80}\n", logger="current")
 
 
 if __name__ == "__main__":

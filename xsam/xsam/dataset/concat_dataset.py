@@ -17,6 +17,9 @@ class ConcatDataset(TorchConcatDataset):
                 dataset.repeats = repeat
 
         super().__init__(datasets=datasets_instance)
+        
+        # 计算总的数据长度
+        self.data_length = sum(len(dataset) for dataset in datasets_instance)
 
     def get_dataset_repeats(self, datasets):
         dataset_lens = [dataset.data_length for dataset in datasets]

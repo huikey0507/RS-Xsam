@@ -64,7 +64,9 @@ class ReferSegDataset(BaseDataset):
 
         # images
         for img_id, img in refer_api.Imgs.items():
-            ref = refer_api.imgToRefs[img_id]
+            ref = refer_api.imgToRefs.get(img_id, None)
+            if ref is None or len(ref) == 0:
+                continue  # Skip images without references
             if ref[0]["split"] != self.data_split:
                 continue
             coco_data["images"].append(
@@ -81,24 +83,35 @@ class ReferSegDataset(BaseDataset):
             assert (isinstance(ann["segmentation"], list) and len(ann["segmentation"]) > 0) or isinstance(
                 ann["segmentation"], dict
             )
+            ref = refer_api.annToRef.get(ann_id, None)
+            # NOTE: one ref may have multiple sentences, but only one annotation.
+            # Skip annotations without references
+            if not ref:
+                continue
+            if ref["split"] != self.data_split:
+                continue
+            
+            # Get category_id from annotation or ref
+            category_id = ann.get("category_id", None)
+            if category_id is None:
+                category_id = ref.get("category_id", None)
+            if category_id is None:
+                # Skip if no category_id found
+                continue
+            
             cur_ann = {
                 "id": ann_id,
                 "image_id": ann["image_id"],
-                "category_id": ann["category_id"],
+                "category_id": category_id,
                 "segmentation": ann["segmentation"],
                 "area": ann["area"],
                 "bbox": ann["bbox"],
                 "iscrowd": ann.get("iscrowd", 0),
+                "refer_sents": [sent for sent in ref["sentences"]],
             }
-            ref = refer_api.annToRef.get(ann_id, None)
-            # NOTE: one ref may have multiple sentences, but only one annotation.
-            if ref:
-                if ref["split"] != self.data_split:
-                    continue
-                cur_ann["refer_sents"] = [sent for sent in ref["sentences"]]
 
-                # only add the annotation if it has refer expressions
-                coco_data["annotations"].append(cur_ann)
+            # only add the annotation if it has refer expressions
+            coco_data["annotations"].append(cur_ann)
 
         # categories as placeholder
         for cat_id, cat_name in refer_api.Cats.items():

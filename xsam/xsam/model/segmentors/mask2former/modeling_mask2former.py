@@ -1508,6 +1508,7 @@ class Mask2FormerPixelDecoder(nn.Module):
         # Apply 1x1 convolution to reduce the channel dimension to d_model (256 by default)
         input_embeds = []
         position_embeddings = []
+        
         for level, x in enumerate(features[::-1][: self.num_feature_levels]):
             input_embeds.append(self.input_projections[level](x))
             position_embeddings.append(self.position_embedding(x))
@@ -2478,7 +2479,7 @@ class Mask2FormerModel(Mask2FormerPreTrainedModel):
         pixel_values: Tensor,
         pixel_mask: Optional[Tensor] = None,
         output_hidden_states: Optional[bool] = None,
-        output_attentions: Optional[bool] = None,
+        output_attentions: Optional[bool] = None,    
         return_dict: Optional[bool] = None,
     ) -> Mask2FormerModelOutput:
         r"""

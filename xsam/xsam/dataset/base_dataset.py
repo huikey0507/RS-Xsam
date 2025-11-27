@@ -28,6 +28,37 @@ debug_mode = os.getenv("DEBUG_MODE", "false").lower() == "true"
 debug_iter = 200
 
 
+def _resolve_image_path(image_folder, image_file):
+    """
+    解析图像文件路径，如果文件不存在，尝试去掉重复前缀再查找
+    
+    Args:
+        image_folder: 图像文件夹路径
+        image_file: 图像文件名
+    
+    Returns:
+        实际存在的图像文件路径
+    """
+    image_path = os.path.join(image_folder, image_file)
+    if os.path.exists(image_path):
+        return image_path
+    
+    # 尝试去掉重复前缀（例如：iSAIDPoca_iSAIDPoca_xxx -> iSAIDPoca_xxx）
+    file_name_base = os.path.splitext(image_file)[0]
+    file_ext = os.path.splitext(image_file)[1]
+    parts = file_name_base.split('_')
+    
+    if len(parts) >= 2 and parts[0] == parts[1]:
+        # 去掉重复的前缀
+        simplified_name = '_'.join(parts[1:]) + file_ext
+        simplified_path = os.path.join(image_folder, simplified_name)
+        if os.path.exists(simplified_path):
+            return simplified_path
+    
+    # 如果还是找不到，返回原始路径（让调用者处理错误）
+    return image_path
+
+
 class BaseDataset(Dataset):
     def __init__(
         self,
@@ -266,7 +297,9 @@ class BaseDataset(Dataset):
         data_dict = copy.deepcopy(self.data[index])
         if data_dict.get("image_file", None) is not None:
             image_file = data_dict["image_file"]
-            pil_image = Image.open(os.path.join(self.image_folder, image_file)).convert("RGB")
+            # 使用辅助函数解析图像路径（处理重复前缀问题）
+            image_path = _resolve_image_path(self.image_folder, image_file)
+            pil_image = Image.open(image_path).convert("RGB")
             if self.image_processor is not None:
                 image = pil_image
                 if self.pad_image_to_square:

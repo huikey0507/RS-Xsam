@@ -88,13 +88,13 @@ def xsam_collate_fn(
         if has_vprompt_mask:
             vprompt_masks.append(example["vprompt_masks"])
         if has_mask_label:
-            mask_labels.append(example["mask_labels"])
+            mask_labels.append(example.get("mask_labels"))
         if has_class_label:
-            class_labels.append(example["class_labels"])
+            class_labels.append(example.get("class_labels"))
         if has_sampled_labels:
-            sampled_labels.append(example["sampled_labels"])
+            sampled_labels.append(example.get("sampled_labels"))
         if has_contiguous_labels:
-            contiguous_labels.append(example["contiguous_labels"])
+            contiguous_labels.append(example.get("contiguous_labels"))
 
     if len(instances) > 1:
         if has_input_ids:
