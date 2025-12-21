@@ -465,13 +465,8 @@ class Visualizer:
         except (AttributeError, KeyError, IndexError, TypeError) as e:
             logger.debug(f"Error accessing dataset_classes: {e}")
         
-        # 2. Try loading directly from JSON file (most reliable for original dataset_id)
-        json_categories = self._load_category_names_from_json()
-        if category_id in json_categories:
-            return json_categories[category_id]
-        
-        # 3. Try thing_classes or stuff_classes (maps contiguous_id to name)
-        # These are fallbacks in case category_id is actually contiguous_id
+        # 2. Try thing_classes or stuff_classes (maps contiguous_id to name)
+        # For ovseg task, category_id is contiguous_id, so prioritize these
         try:
             if hasattr(self.metadata, "thing_classes") and self.metadata.thing_classes:
                 thing_classes = self.metadata.thing_classes
@@ -495,6 +490,12 @@ class Visualizer:
                     return stuff_classes[category_id]
         except (AttributeError, KeyError, IndexError, TypeError):
             pass
+        
+        # 3. Try loading directly from JSON file (most reliable for original dataset_id)
+        # Only use this as fallback, not for ovseg task where user provides custom classes
+        json_categories = self._load_category_names_from_json()
+        if category_id in json_categories:
+            return json_categories[category_id]
         
         # Final fallback - log warning for debugging
         logger.debug(f"Could not find category name for category_id={category_id}. "
@@ -569,6 +570,8 @@ class Visualizer:
             output_img, aux_output_img = self.draw_inter_seg(**kwargs)
         elif "vgdseg" in data_name:
             output_img, aux_output_img = self.draw_vgd_seg(**kwargs)
+        elif "imgconv" in data_name:
+            output_img = self.draw_imgconv(**kwargs)
         else:
             raise ValueError(f"Unsupported task: {data_name}")
 
@@ -935,6 +938,54 @@ class Visualizer:
                 0.5,  # x position: center (0.5 in normalized coordinates)
                 0.02,  # y position: near bottom (2% from bottom in normalized coordinates)
                 f"Question: {wrapped_question}",
+                fontsize=12,
+                color='yellow',  # Use yellow for better visibility
+                bbox=dict(boxstyle='round,pad=0.5', facecolor='black', alpha=0.8, edgecolor='white', linewidth=1.5),
+                ha='center',
+                va='bottom',
+                transform=self.output.ax.transAxes,  # Use axes coordinates (0-1)
+                family='monospace',  # Use monospace for better readability
+            )
+        
+        return self.output
+
+    def draw_imgconv(self, question=None, answer=None, **kwargs):
+        """
+        绘制imgconv（图像对话/VQA）任务的可视化结果。
+        
+        参考draw_ref_seg的样式，在图片底部显示问题和答案。
+        
+        Args:
+            question (str): 问题文本
+            answer (str): 模型生成的答案文本
+            
+        Returns:
+            output (VisImage): image object with visualizations.
+        """
+        import textwrap as textwrap3
+        
+        # 在图片底部显示问题和答案
+        if question or answer:
+            # 计算每行字符数（基于图片宽度）
+            chars_per_line = max(40, int(self.output.width / 10))
+            
+            # 构建要显示的文本
+            text_parts = []
+            if question:
+                wrapped_question = "\n".join(textwrap3.wrap(str(question), width=chars_per_line))
+                text_parts.append(f"Question: {wrapped_question}")
+            if answer:
+                wrapped_answer = "\n".join(textwrap3.wrap(str(answer), width=chars_per_line))
+                text_parts.append(f"Answer: {wrapped_answer}")
+            
+            full_text = "\n\n".join(text_parts)
+            
+            # 在图片底部添加文本，使用与refseg相同的样式
+            # 使用transform来定位（0,0是左下角，1,1是右上角）
+            self.output.ax.text(
+                0.5,  # x position: center (0.5 in normalized coordinates)
+                0.02,  # y position: near bottom (2% from bottom in normalized coordinates)
+                full_text,
                 fontsize=12,
                 color='yellow',  # Use yellow for better visibility
                 bbox=dict(boxstyle='round,pad=0.5', facecolor='black', alpha=0.8, edgecolor='white', linewidth=1.5),

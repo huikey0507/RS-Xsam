@@ -69,10 +69,14 @@ class ReferSegDataset(BaseDataset):
                 continue  # Skip images without references
             if ref[0]["split"] != self.data_split:
                 continue
+            # 保持原始 file_name，让 _resolve_image_path 函数处理路径解析
+            # 如果 file_name 是绝对路径，_resolve_image_path 会直接使用
+            # 如果是相对路径，会与 image_folder 组合
+            file_name = img["file_name"]
             coco_data["images"].append(
                 {
                     "id": img_id,
-                    "file_name": img["file_name"],
+                    "file_name": file_name,
                     "height": img["height"],
                     "width": img["width"],
                 }

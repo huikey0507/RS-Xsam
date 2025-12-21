@@ -8,11 +8,19 @@ from .reason_seg_dataset import ReasonSegDataset
 from .refer_seg_dataset import ReferSegDataset
 from .vgd_seg_dataset import VGDSegDataset
 
+# Alias for backward compatibility
+ImgConvDataset = ImageConvDataset
+GenSegDataset = GenericSegDataset
+RefSegDataset = ReferSegDataset
+
 __all__ = [
     "ConcatDataset",
     "GenericSegDataset",
+    "GenSegDataset",
     "ImageConvDataset",
+    "ImgConvDataset",
     "ReferSegDataset",
+    "RefSegDataset",
     "GCGSegDataset",
     "VGDSegDataset",
     "ReasonSegDataset",

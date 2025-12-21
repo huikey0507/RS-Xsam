@@ -115,7 +115,7 @@ def process_batch(
     mode: str = "tensor",
     save_llm_output: bool = False,
     llm_outputs_list: Optional[list] = None,
-) -> Tuple[bool, Optional[torch.Tensor], Optional[str]]:
+) -> Tuple[bool, Optional[torch.Tensor], Optional[str], Optional[list]]:
     """Process a single batch of data.
 
     Args:
@@ -129,7 +129,7 @@ def process_batch(
         llm_outputs_list: List to store LLM outputs
 
     Returns:
-        Tuple of (success status, segmentation outputs, llm_generation_output)
+        Tuple of (success status, segmentation outputs, llm_generation_output, llm_generation_output_list)
     """
     data_samples = data["data_samples"]
     image_files = data_samples.image_files
@@ -164,26 +164,43 @@ def process_batch(
         )
 
     # Extract LLM generation output
+    llm_generation_output_list = []
     if llm_outputs is not None and hasattr(llm_outputs, "sequences"):
         llm_generation_output_list = model.tokenizer.batch_decode(llm_outputs.sequences)
         llm_generation_output = llm_generation_output_list[0] if llm_generation_output_list else ""
         
         # Save LLM output if requested
+        # 为batch中的每个样本都保存输出（支持batch_size > 1的情况）
         if save_llm_output and llm_outputs_list is not None:
-            llm_outputs_list.append({
-                "image_file": image_files[0] if image_files else "",
-                "question": llm_question_input,
-                "answer": llm_generation_output,
-            })
+            num_outputs = len(llm_generation_output_list)
+            num_images = len(image_files) if isinstance(image_files, list) else 1
+            # 确保每个样本都有对应的输出
+            for i in range(max(num_outputs, num_images)):
+                output_idx = min(i, len(llm_generation_output_list) - 1)
+                image_file = image_files[i] if isinstance(image_files, list) and i < len(image_files) else (image_files[0] if image_files else "")
+                llm_outputs_list.append({
+                    "image_file": image_file,
+                    "question": llm_question_input,  # 同一个batch的问题可能相同
+                    "answer": llm_generation_output_list[output_idx] if llm_generation_output_list else "",
+                })
+    else:
+        llm_generation_output = ""
 
+    # 对于imgconv任务，seg_outputs为None是正常的（这是对话任务，没有分割输出）
     if seg_outputs is None:
-        print_log(
-            rf"Failed to get segmentation outputs: {image_files}, "
-            rf"llm question_input: {repr(llm_question_input)}, "
-            rf"llm generation_output: {repr(llm_generation_output)}",
-            logger="current",
-        )
-        return False, None, llm_generation_output
+        # 检查是否是imgconv任务
+        if "imgconv" in data_name:
+            # imgconv任务没有分割输出是正常的，返回成功
+            return True, None, llm_generation_output, llm_generation_output_list
+        else:
+            # 其他任务如果seg_outputs为None则失败
+            print_log(
+                rf"Failed to get segmentation outputs: {image_files}, "
+                rf"llm question_input: {repr(llm_question_input)}, "
+                rf"llm generation_output: {repr(llm_generation_output)}",
+                logger="current",
+            )
+            return False, None, llm_generation_output, llm_generation_output_list
 
     if "gcg" in data_name and llm_outputs is not None and hasattr(llm_outputs, "sequences"):
         gcg_phrases = [
@@ -194,7 +211,7 @@ def process_batch(
         for i, segmentation_output in enumerate(seg_outputs):
             segmentation_output.update({"gcg_phrases": gcg_phrases[i], "gcg_caption": gcg_captions[i]})
 
-    return True, seg_outputs, llm_generation_output
+    return True, seg_outputs, llm_generation_output, llm_generation_output_list
 
 
 def evaluate_dataset(
@@ -249,7 +266,7 @@ def evaluate_dataset(
             print_log(f"Reached max_vis_samples ({max_vis_samples}), stopping evaluation", logger="current")
             break
             
-        success, seg_outputs, llm_output = process_batch(
+        success, seg_outputs, llm_output, llm_output_list = process_batch(
             model, data, data_name, metadata, generation_config, stop_criteria, mode,
             save_llm_output=True, llm_outputs_list=llm_outputs_list
         )
@@ -269,22 +286,70 @@ def evaluate_dataset(
                 image_infos = image_infos[:remaining]
                 if isinstance(seg_outputs, list):
                     seg_outputs = seg_outputs[:remaining]
+                if llm_output_list:
+                    llm_output_list = llm_output_list[:remaining]
                 evaluator.process(image_infos, seg_outputs)
                 processed_count += remaining
             break
         
-        evaluator.process(image_infos, seg_outputs)
+        # 对于imgconv任务，即使seg_outputs为None也要处理
+        if "imgconv" in data_name:
+            # imgconv任务：将问题和答案传递给evaluator
+            # 直接从process_batch返回的llm_output_list中获取答案
+            if llm_output_list is None:
+                llm_output_list = []
+            for i, img_info in enumerate(image_infos):
+                if isinstance(img_info, dict):
+                    # 从当前batch的llm_output_list获取对应的预测答案
+                    if i < len(llm_output_list):
+                        pred_answer = llm_output_list[i]
+                        # 从input_ids中提取问题
+                        if data["data_dict"].get("input_ids") is not None:
+                            _input_ids = data["data_dict"]["input_ids"]
+                            if isinstance(_input_ids, list) and i < len(_input_ids):
+                                question = model.tokenizer.decode(_input_ids[i][_input_ids[i] > 0])
+                            else:
+                                question = model.tokenizer.decode(_input_ids[_input_ids > 0])
+                        else:
+                            question = ""
+                        if hasattr(evaluator, 'add_prediction'):
+                            evaluator.add_prediction(pred_answer, question, img_info.get("file_name", ""))
+                    # 处理ground truth（从image_info的conversations中提取）
+                    evaluator.process([img_info], None)
+        else:
+            # 其他任务正常处理
+            evaluator.process(image_infos, seg_outputs)
+        
         processed_count += num_samples_in_batch
 
         # Save visualizations and print LLM outputs
-        if rank == 0 and save_visualizations and (max_vis_samples is None or vis_count < max_vis_samples) and seg_outputs is not None:
+        # 对于imgconv任务，即使seg_outputs为None也要可视化
+        should_visualize = (
+            rank == 0 and 
+            save_visualizations and 
+            (max_vis_samples is None or vis_count < max_vis_samples) and
+            (seg_outputs is not None or "imgconv" in data_name)
+        )
+        if should_visualize:
             try:
                 # Print LLM output
                 if llm_output:
                     print_log(f"\n{'='*80}", logger="current")
                     print_log(f"Sample {batch_idx + 1} - {data_name}", logger="current")
-                    print_log(f"Image: {image_infos[0].get('file_name', 'unknown')}", logger="current")
-                    print_log(f"LLM Question: {llm_outputs_list[-1]['question']}", logger="current")
+                    print_log(f"Image: {image_infos[0].get('file_name', 'unknown') if image_infos else 'unknown'}", logger="current")
+                    # 从data中获取问题，而不是从llm_outputs_list
+                    if data["data_dict"].get("input_ids") is not None:
+                        _input_ids = data["data_dict"]["input_ids"]
+                        if isinstance(_input_ids, (list, torch.Tensor)) and len(_input_ids) > 0:
+                            if isinstance(_input_ids, torch.Tensor):
+                                question = model.tokenizer.decode(_input_ids[_input_ids > 0])
+                            else:
+                                question = model.tokenizer.decode(_input_ids[0][_input_ids[0] > 0])
+                        else:
+                            question = model.tokenizer.decode(_input_ids[_input_ids > 0])
+                    else:
+                        question = "N/A"
+                    print_log(f"LLM Question: {question}", logger="current")
                     print_log(f"LLM Answer: {llm_output}", logger="current")
                     print_log(f"{'='*80}\n", logger="current")
 
@@ -297,7 +362,8 @@ def evaluate_dataset(
                         print_log(f"DEBUG: dataset does not have image_folder attribute", logger="current")
 
                 # Save visualization if visualizer is available
-                if visualizer is not None and len(seg_outputs) > 0:
+                # 对于imgconv任务，即使seg_outputs为None也要可视化
+                if visualizer is not None and (len(seg_outputs) > 0 if seg_outputs is not None else "imgconv" in data_name):
                     try:
                         # Get original image
                         # First try to get full path from image_infos
@@ -331,126 +397,185 @@ def evaluate_dataset(
                         if batch_idx < 3:
                             print_log(f"DEBUG: sample_image is None: {sample_image is None}", logger="current")
 
-                        if sample_image is not None and len(seg_outputs) > 0:
-                            # Prepare visualization output
-                            vis_output_file = osp.join(vis_dir, f"sample_{batch_idx:05d}.png")
+                        # 对于imgconv任务，即使seg_outputs为None也要可视化
+                        if sample_image is not None and (len(seg_outputs) > 0 if seg_outputs is not None else "imgconv" in data_name):
+                            # 获取原始图片文件名用于命名可视化文件
+                            original_image_file = ""
+                            if image_infos and len(image_infos) > 0:
+                                img_info = image_infos[0]
+                                if isinstance(img_info, dict):
+                                    original_image_file = img_info.get("file_name", "")
+                                elif hasattr(img_info, "file_name"):
+                                    original_image_file = img_info.file_name
                             
-                            # Get the first segmentation output
-                            seg_output = seg_outputs[0]
+                            # 如果没有从image_infos获取到，尝试从data_samples获取
+                            if not original_image_file and hasattr(data["data_samples"], "image_files") and data["data_samples"].image_files:
+                                original_image_file = data["data_samples"].image_files[0]
                             
-                            # Convert to dict if it's an object
-                            if isinstance(seg_output, dict):
-                                vis_kwargs = seg_output.copy()
-                            elif hasattr(seg_output, "__dict__"):
-                                vis_kwargs = seg_output.__dict__.copy()
-                            elif hasattr(seg_output, "to_dict"):
-                                vis_kwargs = seg_output.to_dict()
+                            # 生成可视化文件名：使用原始图片文件名，如果没有则使用sample_编号
+                            if original_image_file:
+                                # 提取文件名（不含路径）并替换扩展名为.png
+                                base_name = osp.splitext(osp.basename(original_image_file))[0]
+                                vis_filename = f"{base_name}.png"
                             else:
-                                vis_kwargs = {}
+                                vis_filename = f"sample_{batch_idx:05d}.png"
                             
-                            if batch_idx < 3:
-                                print_log(f"DEBUG: seg_output type: {type(seg_output)}, vis_kwargs keys: {list(vis_kwargs.keys())}", logger="current")
+                            vis_output_file = osp.join(vis_dir, vis_filename)
                             
-                            # Get phrases if available, default to empty list if None
-                            phrases = vis_kwargs.get("gcg_phrases", None)
-                            if phrases is None:
-                                phrases = []
-                            
-                            # Ensure segments_info has 'isthing' key for each segment
-                            # _PanopticPrediction.semantic_masks() and instance_masks() require 'isthing' key
-                            if "segments_info" in vis_kwargs and isinstance(vis_kwargs["segments_info"], list):
-                                segments_info = vis_kwargs["segments_info"]
-                                # Check if metadata has thing_dataset_id_to_contiguous_id
-                                thing_contiguous_ids = set()
-                                if metadata is not None and hasattr(metadata, "thing_dataset_id_to_contiguous_id"):
-                                    thing_contiguous_ids = set(metadata.thing_dataset_id_to_contiguous_id.values())
-                                
-                                # Ensure each segment info dict has 'isthing' key
-                                for seg_info in segments_info:
-                                    if isinstance(seg_info, dict) and "isthing" not in seg_info:
-                                        # Try to determine isthing from category_id
-                                        category_id = seg_info.get("category_id", None)
-                                        if category_id is not None and thing_contiguous_ids:
-                                            seg_info["isthing"] = category_id in thing_contiguous_ids
-                                        else:
-                                            # Default to False (stuff) if cannot determine
-                                            seg_info["isthing"] = False
-                            
-                            # Ensure segmentation is torch.Tensor (visualizer expects tensor, not numpy array)
-                            # _PanopticPrediction.__init__ calls torch.unique(segmentation) which requires a Tensor
-                            if "segmentation" in vis_kwargs:
-                                seg = vis_kwargs["segmentation"]
-                                # Convert to tensor if needed
-                                if isinstance(seg, np.ndarray):
-                                    # Convert numpy array to tensor, ensuring correct dtype for segmentation masks
-                                    seg_tensor = torch.from_numpy(seg.copy()).cpu()  # Use .copy() to avoid memory sharing issues
-                                    # Ensure integer dtype for segmentation masks
-                                    if seg_tensor.dtype not in (torch.int32, torch.int64, torch.long):
-                                        seg_tensor = seg_tensor.long()
-                                    vis_kwargs["segmentation"] = seg_tensor
-                                elif torch.is_tensor(seg):
-                                    # Ensure it's on CPU and has correct dtype
-                                    seg_tensor = seg.cpu()
-                                    if seg_tensor.dtype not in (torch.int32, torch.int64, torch.long):
-                                        seg_tensor = seg_tensor.long()
-                                    vis_kwargs["segmentation"] = seg_tensor
-                                else:
-                                    # Convert other types to tensor
-                                    seg_tensor = torch.tensor(seg, dtype=torch.long).cpu()
-                                    vis_kwargs["segmentation"] = seg_tensor
-                                
-                                if batch_idx < 3:
-                                    print_log(f"DEBUG: segmentation type: {type(vis_kwargs['segmentation'])}, shape: {vis_kwargs['segmentation'].shape}, dtype: {vis_kwargs['segmentation'].dtype}, is_tensor: {torch.is_tensor(vis_kwargs['segmentation'])}", logger="current")
-                            
-                            # Remove non-visualization keys
-                            vis_kwargs.pop("gcg_phrases", None)
-                            vis_kwargs.pop("gcg_caption", None)
-                            
-                            if batch_idx < 3:
-                                print_log(f"DEBUG: About to call draw_predictions, output_file: {vis_output_file}", logger="current")
-                            
-                            # Get question text for refseg tasks from image_infos
+                            # Get question text for refseg and imgconv tasks
                             question = None
-                            if "refseg" in data_name or "reaseg" in data_name:
-                                # Get question from image_infos (phrases or sampled_sents)
-                                if image_infos and len(image_infos) > 0:
-                                    img_info = image_infos[0]
-                                    # Try to get phrases or sampled_sents from image_info
-                                    if "phrases" in img_info and img_info["phrases"]:
-                                        # phrases might be a list, get the first one
-                                        phrases_list = img_info["phrases"]
-                                        if isinstance(phrases_list, list) and len(phrases_list) > 0:
-                                            question = phrases_list[0]
-                                        elif isinstance(phrases_list, str):
-                                            question = phrases_list
-                                    elif "sampled_sents" in img_info and img_info["sampled_sents"]:
-                                        # sampled_sents might be a list, get the first one
-                                        sents_list = img_info["sampled_sents"]
-                                        if isinstance(sents_list, list) and len(sents_list) > 0:
-                                            question = sents_list[0]
-                                        elif isinstance(sents_list, str):
-                                            question = sents_list
-                                if batch_idx < 3:
-                                    print_log(f"DEBUG: refseg question from image_infos: {question}", logger="current")
+                            answer = None
                             
-                            # Draw predictions
-                            try:
-                                visualizer.draw_predictions(
-                                    sample_image,
-                                    data_name=data_name,
-                                    output_file=vis_output_file,
-                                    phrases=phrases,
-                                    question=question,
-                                    **vis_kwargs,
-                                )
-                                vis_count += 1
-                                if batch_idx < 3 or vis_count % 10 == 0:
-                                    print_log(f"Successfully saved visualization {vis_count} to {vis_output_file}", logger="current")
-                            except Exception as vis_e:
-                                print_log(f"Error in draw_predictions for sample {batch_idx}: {vis_e}", logger="current")
-                                print_log(f"  seg_output keys: {list(vis_kwargs.keys())}", logger="current")
-                                import traceback
-                                print_log(f"  Traceback: {traceback.format_exc()}", logger="current")
+                            if "imgconv" in data_name:
+                                # 对于imgconv任务，从当前batch的llm_output_list获取答案，从data中获取问题
+                                if llm_output_list and len(llm_output_list) > 0:
+                                    answer = llm_output_list[0]  # 使用当前batch的第一个输出
+                                else:
+                                    answer = llm_output if llm_output else ""
+                                # 从input_ids中提取问题
+                                if data["data_dict"].get("input_ids") is not None:
+                                    _input_ids = data["data_dict"]["input_ids"]
+                                    if isinstance(_input_ids, (list, torch.Tensor)) and len(_input_ids) > 0:
+                                        if isinstance(_input_ids, torch.Tensor):
+                                            question = model.tokenizer.decode(_input_ids[_input_ids > 0])
+                                        else:
+                                            question = model.tokenizer.decode(_input_ids[0][_input_ids[0] > 0])
+                                    else:
+                                        question = model.tokenizer.decode(_input_ids[_input_ids > 0])
+                                else:
+                                    question = ""
+                                
+                                # Draw predictions for imgconv task
+                                try:
+                                    visualizer.draw_predictions(
+                                        sample_image,
+                                        data_name=data_name,
+                                        output_file=vis_output_file,
+                                        question=question,
+                                        answer=answer,
+                                    )
+                                    vis_count += 1
+                                    if batch_idx < 3:
+                                        print_log(f"Successfully saved imgconv visualization to {vis_output_file}", logger="current")
+                                except Exception as e:
+                                    print_log(f"Error saving imgconv visualization for sample {batch_idx}: {e}", logger="current")
+                            else:
+                                # 其他任务：处理seg_outputs
+                                # Get the first segmentation output
+                                seg_output = seg_outputs[0]
+                                
+                                # Convert to dict if it's an object
+                                if isinstance(seg_output, dict):
+                                    vis_kwargs = seg_output.copy()
+                                elif hasattr(seg_output, "__dict__"):
+                                    vis_kwargs = seg_output.__dict__.copy()
+                                elif hasattr(seg_output, "to_dict"):
+                                    vis_kwargs = seg_output.to_dict()
+                                else:
+                                    vis_kwargs = {}
+                                
+                                if batch_idx < 3:
+                                    print_log(f"DEBUG: seg_output type: {type(seg_output)}, vis_kwargs keys: {list(vis_kwargs.keys())}", logger="current")
+                                
+                                # Get phrases if available, default to empty list if None
+                                phrases = vis_kwargs.get("gcg_phrases", None)
+                                if phrases is None:
+                                    phrases = []
+                                
+                                # Ensure segments_info has 'isthing' key for each segment
+                                # _PanopticPrediction.semantic_masks() and instance_masks() require 'isthing' key
+                                if "segments_info" in vis_kwargs and isinstance(vis_kwargs["segments_info"], list):
+                                    segments_info = vis_kwargs["segments_info"]
+                                    # Check if metadata has thing_dataset_id_to_contiguous_id
+                                    thing_contiguous_ids = set()
+                                    if metadata is not None and hasattr(metadata, "thing_dataset_id_to_contiguous_id"):
+                                        thing_contiguous_ids = set(metadata.thing_dataset_id_to_contiguous_id.values())
+                                    
+                                    # Ensure each segment info dict has 'isthing' key
+                                    for seg_info in segments_info:
+                                        if isinstance(seg_info, dict) and "isthing" not in seg_info:
+                                            # Try to determine isthing from category_id
+                                            category_id = seg_info.get("category_id", None)
+                                            if category_id is not None and thing_contiguous_ids:
+                                                seg_info["isthing"] = category_id in thing_contiguous_ids
+                                            else:
+                                                # Default to False (stuff) if cannot determine
+                                                seg_info["isthing"] = False
+                                
+                                # Ensure segmentation is torch.Tensor (visualizer expects tensor, not numpy array)
+                                # _PanopticPrediction.__init__ calls torch.unique(segmentation) which requires a Tensor
+                                if "segmentation" in vis_kwargs:
+                                    seg = vis_kwargs["segmentation"]
+                                    # Convert to tensor if needed
+                                    if isinstance(seg, np.ndarray):
+                                        # Convert numpy array to tensor, ensuring correct dtype for segmentation masks
+                                        seg_tensor = torch.from_numpy(seg.copy()).cpu()  # Use .copy() to avoid memory sharing issues
+                                        # Ensure integer dtype for segmentation masks
+                                        if seg_tensor.dtype not in (torch.int32, torch.int64, torch.long):
+                                            seg_tensor = seg_tensor.long()
+                                        vis_kwargs["segmentation"] = seg_tensor
+                                    elif torch.is_tensor(seg):
+                                        # Ensure it's on CPU and has correct dtype
+                                        seg_tensor = seg.cpu()
+                                        if seg_tensor.dtype not in (torch.int32, torch.int64, torch.long):
+                                            seg_tensor = seg_tensor.long()
+                                        vis_kwargs["segmentation"] = seg_tensor
+                                    else:
+                                        # Convert other types to tensor
+                                        seg_tensor = torch.tensor(seg, dtype=torch.long).cpu()
+                                        vis_kwargs["segmentation"] = seg_tensor
+                                    
+                                    if batch_idx < 3:
+                                        print_log(f"DEBUG: segmentation type: {type(vis_kwargs['segmentation'])}, shape: {vis_kwargs['segmentation'].shape}, dtype: {vis_kwargs['segmentation'].dtype}, is_tensor: {torch.is_tensor(vis_kwargs['segmentation'])}", logger="current")
+                                
+                                # Remove non-visualization keys
+                                vis_kwargs.pop("gcg_phrases", None)
+                                vis_kwargs.pop("gcg_caption", None)
+                                
+                                if batch_idx < 3:
+                                    print_log(f"DEBUG: About to call draw_predictions, output_file: {vis_output_file}", logger="current")
+                                
+                                # Get question text for refseg and reaseg tasks
+                                if "refseg" in data_name or "reaseg" in data_name:
+                                    # Get question from image_infos (phrases or sampled_sents)
+                                    if image_infos and len(image_infos) > 0:
+                                        img_info = image_infos[0]
+                                        # Try to get phrases or sampled_sents from image_info
+                                        if "phrases" in img_info and img_info["phrases"]:
+                                            # phrases might be a list, get the first one
+                                            phrases_list = img_info["phrases"]
+                                            if isinstance(phrases_list, list) and len(phrases_list) > 0:
+                                                question = phrases_list[0]
+                                            elif isinstance(phrases_list, str):
+                                                question = phrases_list
+                                        elif "sampled_sents" in img_info and img_info["sampled_sents"]:
+                                            # sampled_sents might be a list, get the first one
+                                            sents_list = img_info["sampled_sents"]
+                                            if isinstance(sents_list, list) and len(sents_list) > 0:
+                                                question = sents_list[0]
+                                            elif isinstance(sents_list, str):
+                                                question = sents_list
+                                    if batch_idx < 3:
+                                        print_log(f"DEBUG: refseg question from image_infos: {question}", logger="current")
+                                
+                                # Draw predictions for other tasks
+                                try:
+                                    visualizer.draw_predictions(
+                                        sample_image,
+                                        data_name=data_name,
+                                        output_file=vis_output_file,
+                                        phrases=phrases,
+                                        question=question,
+                                        **vis_kwargs,
+                                    )
+                                    vis_count += 1
+                                    if batch_idx < 3 or vis_count % 10 == 0:
+                                        print_log(f"Successfully saved visualization {vis_count} to {vis_output_file}", logger="current")
+                                except Exception as vis_e:
+                                    print_log(f"Error in draw_predictions for sample {batch_idx}: {vis_e}", logger="current")
+                                    print_log(f"  seg_output keys: {list(vis_kwargs.keys())}", logger="current")
+                                    import traceback
+                                    print_log(f"  Traceback: {traceback.format_exc()}", logger="current")
                         else:
                             if batch_idx < 3:
                                 if sample_image is None:
@@ -474,7 +599,36 @@ def evaluate_dataset(
     print_log(f"Evaluating {data_name} done!", logger="current")
     if rank == 0 and save_visualizations:
         print_log(f"Saved {vis_count} visualizations to {vis_dir}", logger="current")
-    evaluator.evaluate()
+    
+    # 执行评估并获取结果
+    eval_results = evaluator.evaluate()
+    
+    # 保存评估结果到txt文件
+    if rank == 0 and output_dir is not None and eval_results is not None:
+        results_txt_file = osp.join(output_dir, "evaluation_results", f"{data_name}_results.txt")
+        os.makedirs(osp.dirname(results_txt_file), exist_ok=True)
+        
+        with open(results_txt_file, 'w', encoding='utf-8') as f:
+            f.write(f"Evaluation Results for {data_name}\n")
+            f.write("=" * 80 + "\n\n")
+            f.write(f"Number of samples: {processed_count}\n")
+            f.write(f"Failed samples: {failed_cnt}\n\n")
+            
+            # 根据评估器类型格式化结果
+            if isinstance(eval_results, dict):
+                for key, value in eval_results.items():
+                    if isinstance(value, (int, float)):
+                        f.write(f"{key}: {value:.4f}\n")
+                    elif isinstance(value, (list, tuple)):
+                        f.write(f"{key}: {value}\n")
+                    else:
+                        f.write(f"{key}: {value}\n")
+            elif hasattr(eval_results, '__str__'):
+                f.write(str(eval_results))
+            else:
+                f.write(f"Results: {eval_results}\n")
+        
+        print_log(f"Evaluation results saved to: {results_txt_file}", logger="current")
 
 
 def main():
@@ -555,6 +709,14 @@ def main():
             visualizer = None
 
     # Evaluate on all datasets
+    # 支持通过环境变量过滤任务
+    eval_only_task = os.environ.get("EVAL_ONLY_TASK", None)
+    if eval_only_task:
+        print_log(f"只评估任务: {eval_only_task}", logger="current")
+        cfg.val_datasets = [d for d in cfg.val_datasets if d.get('task_name') == eval_only_task]
+        cfg.val_evaluators = [e for e in cfg.val_evaluators if eval_only_task in e.get('data_name', '')]
+        print_log(f"过滤后: {len(cfg.val_datasets)} 个数据集, {len(cfg.val_evaluators)} 个评估器", logger="current")
+    
     assert len(cfg.val_datasets) == len(
         cfg.val_evaluators
     ), f"len(cfg.val_datasets) = {len(cfg.val_datasets)}, len(cfg.val_evaluators) = {len(cfg.val_evaluators)}"
@@ -587,6 +749,7 @@ def main():
     print_log(f"  - Predictions: {args.work_dir}/pred_data/", logger="current")
     print_log(f"  - Visualizations: {args.work_dir}/visualizations/", logger="current")
     print_log(f"  - LLM Outputs: {args.work_dir}/llm_outputs/", logger="current")
+    print_log(f"  - Evaluation Results (TXT): {args.work_dir}/evaluation_results/", logger="current")
     print_log(f"{'='*80}\n", logger="current")
 
 

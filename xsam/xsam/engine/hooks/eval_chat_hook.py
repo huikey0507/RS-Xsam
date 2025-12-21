@@ -217,11 +217,29 @@ class EvaluateChatHook(Hook):
             self.postprocess_fns,
         ):
             data_name = osp.splitext(osp.basename(sample_image_file))[0]
+            # 如果 image_processor 是 SiglipProcessor，需要使用内部的 image_processor 属性
+            actual_image_processor = self.image_processor
+            if hasattr(self.image_processor, 'image_processor'):
+                actual_image_processor = self.image_processor.image_processor
+            
+            # 获取 image_mean，优先使用 actual_image_processor 的，否则使用外层的
+            if hasattr(actual_image_processor, 'image_mean'):
+                image_mean = actual_image_processor.image_mean
+            elif hasattr(self.image_processor, 'image_mean'):
+                image_mean = self.image_processor.image_mean
+            else:
+                # 默认值（SigLIP 的标准均值）
+                image_mean = [0.5, 0.5, 0.5]
+            
             image = expand2square(
                 sample_image,
-                tuple(int(x * 255) for x in self.image_processor.image_mean),
+                tuple(int(x * 255) for x in image_mean),
             )
-            pixel_values = self.image_processor.preprocess(image, return_tensors="pt")["pixel_values"][0]
+            # 使用实际的图像处理器处理图像
+            if hasattr(actual_image_processor, 'preprocess'):
+                pixel_values = actual_image_processor.preprocess(image, return_tensors="pt")["pixel_values"][0]
+            else:
+                pixel_values = actual_image_processor(image, return_tensors="pt")["pixel_values"][0]
             pixel_values = pixel_values.unsqueeze(0).to(device)
 
             sample_input = DEFAULT_IMAGE_TOKEN + "\n" + sample_input

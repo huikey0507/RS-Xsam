@@ -24,6 +24,7 @@ export INIT_DIR="$init_dir/"
 export WORK_DIR="$work_dir/"
 export LMUData="$data_dir/LMUData"
 export HF_HOME="$init_dir/huggingface"
+export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 export TRANSFORMERS_OFFLINE="${TRANSFORMERS_OFFLINE:-1}"
 export TRANSFORMERS_VERBOSITY=error
 export TOKENIZERS_PARALLELISM=false
@@ -33,7 +34,19 @@ export TORCH_NCCL_ASYNC_ERROR_HANDLING=1
 export NCCL_NET_GDR_LEVEL=2
 export MKL_NUM_THREADS=4
 export OMP_NUM_THREADS=4
-export NCCL_TIMEOUT=36000
+export NCCL_TIMEOUT=72000  # 20小时超时（秒）
+export DIST_TIMEOUT=72000  # PyTorch分布式超时时间（秒）
+# NCCL 优化环境变量
+export NCCL_IB_DISABLE=0  # 启用 InfiniBand（如果可用）
+export NCCL_SOCKET_IFNAME=^docker0,lo  # 排除docker和loopback接口
+export NCCL_DEBUG=WARN  # 减少NCCL日志输出（可选：INFO用于调试）
+export NCCL_P2P_DISABLE=0  # 启用P2P通信
+export NCCL_SHM_DISABLE=0  # 启用共享内存
+export NCCL_BLOCKING_WAIT=1  # 使用阻塞等待，避免超时
+export NCCL_ASYNC_ERROR_HANDLING=1  # 异步错误处理
+export NCCL_TREE_THRESHOLD=0  # 使用 tree 算法（适用于多GPU）
+export NCCL_NSOCKS_PERTHREAD=4  # 每个线程的 socket 数
+export NCCL_SOCKET_NTHREADS=2  # socket 线程数
 
 #######################################################################
 #                          PART 3  Run Config                          #
@@ -138,7 +151,7 @@ if [[ "$work_dir" == "$root_dir/wkdrs" || "$work_dir" == "$root_dir/wkdrs/" ]]; 
         if [[ "$suffix" == -* ]]; then
             suffix_norm="$suffix"
         else
-            suffix_norm="-$suffix"
+            suffix_norm="_$suffix"
         fi
     fi
     work_dir="$work_dir/$prefix/$model_name$suffix_norm"
@@ -197,24 +210,21 @@ do
     cd $code_dir
     export CODE_DIR="$code_dir/"
     echo -e "$log_format code_dir: $code_dir"
-    
-    # Convert config_file to absolute path if it's relative
-    if [[ "$config_file" != /* ]]; then
-        # If relative path, make it absolute from root_dir
-        config_file_abs="$(realpath $root_dir/$config_file)"
-    else
-        config_file_abs="$config_file"
-    fi
+
+    [ -f "$config_file" ] || config_file="${config_file#$code_name/}"
+    [ -f "$config_file" ] || { echo -e "$log_format Config file not found: $config_file" >&2; exit 1; }
     
     # mode: train
     trained_flag=0
     if [ $mode = "train" ]; then
         echo -e "$log_format Training $model_name."
+        echo -e "$log_format NCCL_TIMEOUT=${NCCL_TIMEOUT}s, DIST_TIMEOUT=${DIST_TIMEOUT}s"
         PYTHONPATH="$(realpath $code_dir)":$PYTHONPATH OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
             torchrun --master_addr=$master_addr --master_port=$master_port --nproc_per_node=$gpu_per_node \
             $code_dir/xsam/tools/train.py \
-            $config_file_abs \
+            $config_file \
             --work-dir $work_dir \
+            --resume auto \
             --launcher pytorch \
             --deepspeed deepspeed_zero2 \
             --seed 1024 | { [ $node_rank = "0" ] && tee $work_dir/${mode}-${time}.log || cat; }
@@ -230,7 +240,7 @@ do
         PYTHONPATH="$(realpath $code_dir)":$PYTHONPATH OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
             torchrun --master_addr=$master_addr --master_port=$master_port --nproc_per_node=$gpu_per_node \
             $code_dir/xsam/tools/eval.py \
-            $config_file_abs \
+            $config_file \
             --launcher pytorch \
             --work-dir $work_dir \
             --seed 0 \
@@ -242,7 +252,7 @@ do
             echo -e "$log_format Converting $model_name to HF format."
             PYTHONPATH="$(realpath $code_dir)":$PYTHONPATH \
                 python $code_dir/xsam/tools/model_tools/pth_to_hf.py \
-                $config_file_abs \
+                $code_dir/$config_file \
                 $work_dir
         fi
         # Remove existing target and create/refresh symlink safely
@@ -268,7 +278,7 @@ do
         echo -e "$log_format Visualizing $model_name."
         PYTHONPATH="$(realpath $code_dir)":$PYTHONPATH OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
             python $code_dir/xsam/tools/visualize.py \
-            $config_file_abs \
+            $config_file \
             --work-dir $work_dir \
             --seed 0 \
             --pth_model latest | { [ $node_rank = "0" ] && tee $work_dir/${mode}-${time}.log || cat; }
@@ -279,7 +289,7 @@ do
         mkdir -p "$work_dir/app_logs"
         PYTHONPATH="$(realpath $code_dir)":$PYTHONPATH OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
             python $code_dir/xsam/demo/app.py \
-            $config_file_abs \
+            $config_file \
             --work-dir $work_dir \
             --log-dir $work_dir/app_logs \
             --pth_model latest \

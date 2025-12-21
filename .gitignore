@@ -24,10 +24,25 @@ __pycache__/
 .vscode/
 .idea/
 
-# 评估结果
+# 评估结果和图片
 eval_results/
 validation_results*/
+demo_outputs/
+test_images/
+labeled_visualization/
+labeled_visualization*/
+training_samples_visualization/
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.bmp
 
 # 视频文件
 docs/videos/*.mp4
 *.mp4
+
+# 其他临时文件
+.gradio/
+nohup.out
+*.out

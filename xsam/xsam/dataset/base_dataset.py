@@ -34,11 +34,19 @@ def _resolve_image_path(image_folder, image_file):
     
     Args:
         image_folder: 图像文件夹路径
-        image_file: 图像文件名
+        image_file: 图像文件名或路径（可能是绝对路径）
     
     Returns:
         实际存在的图像文件路径
     """
+    # 如果 image_file 已经是绝对路径，直接使用
+    if os.path.isabs(image_file):
+        if os.path.exists(image_file):
+            return image_file
+        # 如果绝对路径不存在，尝试使用相对路径
+        image_file = os.path.basename(image_file)
+    
+    # 使用相对路径组合
     image_path = os.path.join(image_folder, image_file)
     if os.path.exists(image_path):
         return image_path
@@ -302,9 +310,27 @@ class BaseDataset(Dataset):
             pil_image = Image.open(image_path).convert("RGB")
             if self.image_processor is not None:
                 image = pil_image
+                # 如果 image_processor 是 SiglipProcessor，需要使用内部的 image_processor 属性
+                actual_image_processor = self.image_processor
+                if hasattr(self.image_processor, 'image_processor'):
+                    actual_image_processor = self.image_processor.image_processor
+                
                 if self.pad_image_to_square:
-                    image = expand2square(pil_image, tuple(int(x * 255) for x in self.image_processor.image_mean))
-                image = self.image_processor.preprocess(image, return_tensors="pt")["pixel_values"][0]
+                    # 获取 image_mean，优先使用 actual_image_processor 的，否则使用外层的
+                    if hasattr(actual_image_processor, 'image_mean'):
+                        image_mean = actual_image_processor.image_mean
+                    elif hasattr(self.image_processor, 'image_mean'):
+                        image_mean = self.image_processor.image_mean
+                    else:
+                        # 默认值（SigLIP 的标准均值）
+                        image_mean = [0.5, 0.5, 0.5]
+                    image = expand2square(pil_image, tuple(int(x * 255) for x in image_mean))
+                
+                # 使用实际的图像处理器处理图像
+                if hasattr(actual_image_processor, 'preprocess'):
+                    image = actual_image_processor.preprocess(image, return_tensors="pt")["pixel_values"][0]
+                else:
+                    image = actual_image_processor(image, return_tensors="pt")["pixel_values"][0]
                 data_dict["pixel_values"] = image
             if self.extra_image_processor is not None:
                 data_dict.update(self._decode_mask(data_dict))

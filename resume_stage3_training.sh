@@ -83,7 +83,16 @@ export TORCH_NCCL_ASYNC_ERROR_HANDLING=1
 export NCCL_NET_GDR_LEVEL=2
 export MKL_NUM_THREADS=4
 export OMP_NUM_THREADS=4
-export NCCL_TIMEOUT=36000
+export NCCL_TIMEOUT=36000  # 10小时超时（秒）
+export DIST_TIMEOUT=36000  # PyTorch分布式超时时间（秒）
+# NCCL 优化环境变量
+export NCCL_IB_DISABLE=0  # 启用 InfiniBand（如果可用）
+export NCCL_IB_GID_INDEX=3  # InfiniBand GID索引
+export NCCL_SOCKET_IFNAME=^docker0,lo  # 排除docker和loopback接口
+export NCCL_DEBUG=WARN  # 减少NCCL日志输出（可选：INFO用于调试）
+export NCCL_P2P_DISABLE=0  # 启用P2P通信
+export NCCL_SHM_DISABLE=0  # 启用共享内存
+export NCCL_TREE_THRESHOLD=0  # 使用tree算法（适用于多GPU）
 
 # 确定工作目录
 WORK_DIR_PATH="${X_SAM_DIR}/wkdrs/s3_mixed_finetune/xsam_phi3_mini_4k_instruct_siglip2_so400m_p14_384_sam_large_m2f_gpu16_mixed_finetune3"
@@ -134,7 +143,8 @@ export PYTHONPATH="$(realpath ${CODE_DIR}):${PYTHONPATH}"
 
 # 使用torchrun启动训练
 PYTHONPATH="${PYTHONPATH}" OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
-    torchrun --nproc_per_node=${GPU_PER_NODE} \
+    torchrun \
+    --nproc_per_node=${GPU_PER_NODE} \
     "${TRAIN_SCRIPT}" \
     "${X_SAM_DIR}/${CONFIG_FILE}" \
     --work-dir "${WORK_DIR_PATH}" \

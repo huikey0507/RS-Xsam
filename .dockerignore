@@ -1,0 +1,73 @@
+# Git相关
+.git
+.gitignore
+.gitattributes
+
+# Python相关
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.so
+*.egg
+*.egg-info
+dist
+build
+.pytest_cache
+.coverage
+htmlcov
+
+# 环境相关
+.env
+.venv
+venv/
+env/
+
+# IDE相关
+.vscode
+.idea
+*.swp
+*.swo
+*~
+
+# 日志文件
+*.log
+logs/
+
+# 工作目录和输出
+wkdrs/
+wkdrs*/
+work_dirs/
+runs/
+checkpoints/
+eval_results/
+labeled_visualization/
+labeled_visualization*/
+training_samples_visualization/
+validation_results*/
+
+# 数据文件（如果太大）
+datas/
+test_images/
+
+# 临时文件
+tmp/
+temp/
+*.tmp
+
+# 文档和图片
+*.md
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.pdf
+
+# Conda环境（不需要复制，会在Docker中重建）
+# 但需要保留environment.yml
+
+# 其他
+.DS_Store
+Thumbs.db
+

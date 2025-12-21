@@ -3,8 +3,132 @@ import json
 import logging
 import os
 import os.path as osp
+import sys
 import warnings
 from functools import partial
+from datetime import timedelta
+import torch
+import torch.distributed as dist
+
+# 在导入其他模块之前，确保 xsam 模块可以被找到
+# 获取当前脚本所在目录的父目录（xsam/xsam/），并将其添加到 sys.path
+_current_file = osp.abspath(__file__)
+_current_dir = osp.dirname(_current_file)  # tools/
+_xsam_dir = osp.dirname(osp.dirname(_current_dir))  # xsam/xsam/
+if _xsam_dir not in sys.path:
+    sys.path.insert(0, _xsam_dir)
+
+# 在导入 torch 之前就设置环境变量，确保超时在torchrun初始化时就被读取
+# 这是最关键的：必须在torch.distributed初始化之前设置
+_timeout_seconds = int(os.environ.get("NCCL_TIMEOUT", os.environ.get("DIST_TIMEOUT", 72000)))
+_timeout_ms = _timeout_seconds * 1000
+_timeout = timedelta(seconds=_timeout_seconds)
+# 设置所有相关的环境变量（必须在导入torch之前）
+os.environ["TORCH_DISTRIBUTED_DEFAULT_TIMEOUT"] = str(_timeout_ms)
+os.environ["NCCL_TIMEOUT"] = str(_timeout_seconds)
+os.environ["DIST_TIMEOUT"] = str(_timeout_seconds)
+# 确保 PyTorch 使用正确的超时值（以秒为单位，但传递给 init_process_group 需要 timedelta）
+print(f"[X-SAM] Setting NCCL timeout to {_timeout_seconds} seconds ({_timeout_seconds/3600:.1f} hours)", file=sys.stderr)
+print(f"[X-SAM] Setting TORCH_DISTRIBUTED_DEFAULT_TIMEOUT to {_timeout_ms} ms", file=sys.stderr)
+
+# 关键修复：如果分布式已经初始化（torchrun可能已经初始化），直接设置超时
+if dist.is_initialized():
+    try:
+        pg = dist.distributed_c10d._get_default_group()
+        local_rank = os.environ.get("LOCAL_RANK", "0")
+        
+        # 尝试多种方式修改超时
+        old_timeout = None
+        if hasattr(pg, '_timeout'):
+            old_timeout = pg._timeout
+            pg._timeout = _timeout
+        if hasattr(pg, 'timeout'):
+            old_timeout = getattr(pg, 'timeout', None)
+            pg.timeout = _timeout
+        
+        # 尝试直接修改ProcessGroupNCCL的内部超时（毫秒）
+        try:
+            # ProcessGroupNCCL内部使用毫秒存储超时
+            if hasattr(pg, '_default_pg_timeout'):
+                pg._default_pg_timeout = _timeout_ms
+            # 尝试修改所有NCCL通信器的超时
+            if hasattr(pg, '_pg'):
+                for comm_key, comm in pg._pg.items():
+                    if hasattr(comm, 'timeout'):
+                        comm.timeout = _timeout_ms
+                    # 尝试修改NCCL通信器的内部超时
+                    if hasattr(comm, '_timeout'):
+                        comm._timeout = _timeout_ms
+        except Exception as inner_e:
+            if local_rank == "0":
+                print(f"[X-SAM] Could not set internal NCCL timeout: {inner_e}", file=sys.stderr)
+        
+        if local_rank == "0":
+            print(f"[X-SAM] Distributed already initialized, updating timeout from {old_timeout} to {_timeout} ({_timeout_seconds}s, {_timeout_ms}ms)", file=sys.stderr)
+            # 验证超时是否真的被设置
+            current_timeout = getattr(pg, '_timeout', None)
+            print(f"[X-SAM] Current ProcessGroup._timeout: {current_timeout}", file=sys.stderr)
+    except Exception as e:
+        local_rank = os.environ.get("LOCAL_RANK", "0")
+        if local_rank == "0":
+            print(f"[X-SAM] Warning: Could not update timeout for existing ProcessGroup: {e}", file=sys.stderr)
+            import traceback
+            traceback.print_exc(file=sys.stderr)
+
+# Patch init_process_group 以确保超时被设置
+if not hasattr(dist, '_xsam_train_patched'):
+    _original_init_process_group = dist.init_process_group
+    
+    def _patched_init_process_group_train(*args_patch, **kwargs_patch):
+        # 强制设置超时，即使已经存在也要确保使用我们的值
+        kwargs_patch['timeout'] = _timeout
+        # 添加调试信息
+        local_rank = os.environ.get("LOCAL_RANK", "0")
+        if local_rank == "0":
+            print(f"[X-SAM] init_process_group called with timeout={_timeout} ({_timeout_seconds}s)", file=sys.stderr)
+            print(f"[X-SAM] Force setting timeout to {_timeout_seconds} seconds", file=sys.stderr)
+        result = _original_init_process_group(*args_patch, **kwargs_patch)
+        
+        # 初始化后立即设置超时
+        try:
+            if dist.is_initialized():
+                pg = dist.distributed_c10d._get_default_group()
+                # 尝试多种方式设置超时
+                if hasattr(pg, '_timeout'):
+                    pg._timeout = _timeout
+                if hasattr(pg, 'timeout'):
+                    pg.timeout = _timeout
+                # 尝试设置NCCL内部超时（使用毫秒）
+                try:
+                    # 通过反射访问内部属性
+                    if hasattr(pg, '_pg'):
+                        for comm_key, comm in pg._pg.items():
+                            if hasattr(comm, 'timeout'):
+                                comm.timeout = _timeout_ms  # NCCL使用毫秒
+                            # 尝试修改NCCL通信器的内部超时
+                            if hasattr(comm, '_timeout'):
+                                comm._timeout = _timeout_ms
+                except Exception as inner_e:
+                    if local_rank == "0":
+                        print(f"[X-SAM] Could not set NCCL comm timeout: {inner_e}", file=sys.stderr)
+                if local_rank == "0":
+                    print(f"[X-SAM] Set ProcessGroup timeout to {_timeout_seconds}s after init", file=sys.stderr)
+        except Exception as e:
+            if local_rank == "0":
+                print(f"[X-SAM] Warning: Could not set ProcessGroup timeout: {e}", file=sys.stderr)
+        
+        # 验证超时是否生效
+        if hasattr(dist, 'get_backend'):
+            try:
+                backend = dist.get_backend()
+                if local_rank == "0":
+                    print(f"[X-SAM] Distributed backend initialized: {backend}", file=sys.stderr)
+            except:
+                pass
+        return result
+    
+    dist.init_process_group = _patched_init_process_group_train
+    dist._xsam_train_patched = True
 
 from mmengine.config import Config, DictAction
 from mmengine.config.lazy import LazyObject
@@ -116,6 +240,26 @@ def check_cfg(cfg, args):
 
 def main():
     args = parse_args()
+
+    # 检查 CUDA 可用性（在初始化分布式训练之前）
+    if args.deepspeed or args.launcher == "pytorch":
+        if not torch.cuda.is_available():
+            error_msg = (
+                "错误: 未检测到 CUDA GPU。\n"
+                "请检查:\n"
+                "1. 容器是否使用 --gpus 参数启动（例如: docker run --gpus all ...）\n"
+                "2. nvidia-docker 或 nvidia-container-toolkit 是否已正确安装\n"
+                "3. 运行 'nvidia-smi' 检查 GPU 是否可见\n"
+                "4. 运行 'python -c \"import torch; print(torch.cuda.is_available())\"' 检查 PyTorch 是否能检测到 GPU\n"
+            )
+            print_log(error_msg, logger="current", level=logging.ERROR)
+            sys.exit(1)
+        else:
+            print_log(
+                f"检测到 {torch.cuda.device_count()} 个 CUDA GPU",
+                logger="current",
+                level=logging.INFO,
+            )
 
     # parse config
     if not osp.isfile(args.config):
@@ -333,7 +477,30 @@ def main():
                         level=logging.WARNING,
                     )
                 grad_clip = mm_max_norm
-                ds_cfg = auto_dtype_of_deepspeed_config(ds_cfg)
+                # 尝试使用 xtuner 的 auto_dtype_of_deepspeed_config，如果失败则手动处理
+                try:
+                    ds_cfg = auto_dtype_of_deepspeed_config(ds_cfg)
+                except (AttributeError, NameError) as e:
+                    # 修复 xtuner 中 get_torch_device() 返回 torch.cpu 模块的问题
+                    print_log(
+                        f"Warning: auto_dtype_of_deepspeed_config failed ({e}), using manual dtype configuration.",
+                        logger="current",
+                        level=logging.WARNING,
+                    )
+                    if ds_cfg.get('fp16') and not ds_cfg.get('bf16'):
+                        if ds_cfg.get('fp16').get('enabled') == 'auto':
+                            ds_cfg['fp16']['enabled'] = torch.cuda.is_available()
+                    elif not ds_cfg.get('fp16') and ds_cfg.get('bf16'):
+                        if ds_cfg.get('bf16').get('enabled') == 'auto':
+                            ds_cfg['bf16']['enabled'] = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+                    elif ds_cfg.get('fp16') and ds_cfg.get('bf16'):
+                        if ds_cfg.get('fp16').get('enabled') == 'auto':
+                            ds_cfg['fp16']['enabled'] = torch.cuda.is_available()
+                        if ds_cfg.get('bf16').get('enabled') == 'auto':
+                            ds_cfg['bf16']['enabled'] = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+                        if (ds_cfg['fp16']['enabled'] is True and ds_cfg['bf16']['enabled'] is True):
+                            ds_cfg['fp16']['enabled'] = False
+                            ds_cfg['bf16']['enabled'] = True
                 exclude_frozen_parameters = (
                     True if digit_version(deepspeed.__version__) >= digit_version("0.10.1") else None
                 )
@@ -366,6 +533,24 @@ def main():
             # build customized runner from the registry
             # if 'runner_type' is set in the cfg
             runner = RUNNERS.build(cfg)
+
+        # 关键修复：在Runner初始化后，再次确保超时设置生效
+        if dist.is_initialized():
+            try:
+                pg = dist.distributed_c10d._get_default_group()
+                if hasattr(pg, '_timeout'):
+                    old_timeout = pg._timeout
+                    pg._timeout = _timeout
+                    local_rank = os.environ.get("LOCAL_RANK", "0")
+                    if local_rank == "0":
+                        print(f"[X-SAM] Final timeout update: {old_timeout} -> {_timeout} ({_timeout_seconds}s)", file=sys.stderr)
+                        # 验证超时是否真的被设置
+                        current_timeout = pg._timeout
+                        print(f"[X-SAM] Current ProcessGroup timeout: {current_timeout} (expected: {_timeout})", file=sys.stderr)
+            except Exception as e:
+                local_rank = os.environ.get("LOCAL_RANK", "0")
+                if local_rank == "0":
+                    print(f"[X-SAM] Warning: Final timeout update failed: {e}", file=sys.stderr)
 
         # start training
         runner.train()

@@ -41,20 +41,34 @@ class ImageConvDataset(BaseDataset):
         self.max_dataset_length = kwargs.get("max_dataset_length", None)
         self.preprocess_text_data = kwargs.get("preprocess_text_data", False)
         self.is_multimodal = kwargs.get("is_multimodal", False)
+    
+    def _set_metadata(self, **kwargs):
+        """为imgconv任务设置metadata（imgconv不需要分割相关的metadata）"""
+        from .utils.catalog import MetadataCatalog
+        metadata = MetadataCatalog.get(f"{self.data_name}")
+        # imgconv任务不需要分割相关的metadata，只需要一个基本的metadata对象
+        metadata.set(
+            ignore_label=255,
+            label_divisor=1000,
+        )
+        self._metadata = metadata
 
     @property
     def modality_length(self):
-        length_list = []
-        for data_dict in self.data:
-            cur_len = (
-                sum(len(conv["value"].split()) for conv in data_dict["conversations"])
-                if not self.preprocess_text_data
-                else len(data_dict["input_ids"])
-            )
-            if data_dict.get("image", None) is None:
-                cur_len = -cur_len
-            length_list.append(cur_len)
-        return length_list
+        # 缓存 modality_length 结果，避免重复计算
+        if not hasattr(self, '_cached_modality_length'):
+            length_list = []
+            for data_dict in self.data:
+                cur_len = (
+                    sum(len(conv["value"].split()) for conv in data_dict["conversations"])
+                    if not self.preprocess_text_data
+                    else len(data_dict["input_ids"])
+                )
+                if data_dict.get("image", None) is None:
+                    cur_len = -cur_len
+                length_list.append(cur_len)
+            self._cached_modality_length = length_list
+        return self._cached_modality_length
 
     def _load_ann_data(self):
         assert self.offline_processed_text_folder or (self.data_path and self.tokenizer)
@@ -71,8 +85,10 @@ class ImageConvDataset(BaseDataset):
         if self.offline_processed_text_folder is not None:
             self.data = load_from_disk(self.offline_processed_text_folder)
         else:
+            # 使用更高效的文件读取方式
             if self.data_path.endswith(".json"):
-                json_data = json.load(open(self.data_path))
+                with open(self.data_path, 'r', encoding='utf-8') as f:
+                    json_data = json.load(f)
             elif self.data_path.endswith(".jsonl"):
                 json_data = load_jsonl(self.data_path)
             else:
@@ -98,26 +114,60 @@ class ImageConvDataset(BaseDataset):
                 )
                 data = text_data
 
+        # 优化数据预处理：使用列表推导式而不是循环
+        processed_data = []
         for d in data:
             if self.preprocess_fn is not None:
                 d = self.preprocess_fn(d)
             if "image" not in d:
                 continue
             d["image_file"] = d.pop("image")
+            processed_data.append(d)
+        
+        # 初始化metadata（imgconv任务需要）
+        self._set_metadata()
 
-        return data
+        return processed_data
 
     def __getitem__(self, index):
         index = index % self.data_length
         data_dict = copy.deepcopy(self.data[index])
         if data_dict.get("image_file", None) is not None:
             image_file = data_dict["image_file"]
-            pil_image = Image.open(os.path.join(self.image_folder, image_file)).convert("RGB")
+            # 使用更高效的路径组合和错误处理
+            image_path = os.path.join(self.image_folder, image_file)
+            try:
+                pil_image = Image.open(image_path).convert("RGB")
+            except Exception as e:
+                print_log(
+                    f"Failed to load image: {image_path}, error: {e}",
+                    logger="current",
+                    level=logging.ERROR,
+                )
+                raise
             if self.image_processor is not None:
                 image = pil_image
+                # 如果 image_processor 是 SiglipProcessor，需要使用内部的 image_processor 属性
+                actual_image_processor = self.image_processor
+                if hasattr(self.image_processor, 'image_processor'):
+                    actual_image_processor = self.image_processor.image_processor
+                
                 if self.pad_image_to_square:
-                    image = expand2square(pil_image, tuple(int(x * 255) for x in self.image_processor.image_mean))
-                image = self.image_processor.preprocess(image, return_tensors="pt")["pixel_values"][0]
+                    # 获取 image_mean，优先使用 actual_image_processor 的，否则使用外层的
+                    if hasattr(actual_image_processor, 'image_mean'):
+                        image_mean = actual_image_processor.image_mean
+                    elif hasattr(self.image_processor, 'image_mean'):
+                        image_mean = self.image_processor.image_mean
+                    else:
+                        # 默认值（SigLIP 的标准均值）
+                        image_mean = [0.5, 0.5, 0.5]
+                    image = expand2square(pil_image, tuple(int(x * 255) for x in image_mean))
+                
+                # 使用实际的图像处理器处理图像
+                if hasattr(actual_image_processor, 'preprocess'):
+                    image = actual_image_processor.preprocess(image, return_tensors="pt")["pixel_values"][0]
+                else:
+                    image = actual_image_processor(image, return_tensors="pt")["pixel_values"][0]
                 data_dict["pixel_values"] = image
             if self.extra_image_processor is not None:
                 seg_output = self.extra_image_processor.preprocess(pil_image, return_tensors="pt")

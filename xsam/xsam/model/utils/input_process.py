@@ -71,14 +71,23 @@ def prepare_inputs_labels_for_multimodal(
     new_cond_ids = []
     new_seg_ids = []
     new_labels = []
-    cur_image_idx = 0
     for batch_idx, cur_input_ids in enumerate(input_ids):
         num_images = (cur_input_ids == IMAGE_TOKEN_INDEX).sum()
         num_regions = (cur_input_ids == REGION_TOKEN_INDEX).sum()
 
         if num_images == 0 and num_regions == 0:
             cur_inputs_embeds = llm.get_input_embeddings()(cur_input_ids)
-            cur_inputs_embeds = torch.cat([cur_inputs_embeds, cur_pixel_values[0:0]], dim=0)
+            # 创建一个空张量用于拼接，保持维度一致性
+            if isinstance(pixel_values, list) and len(pixel_values) > 0:
+                empty_pixel_values = pixel_values[0][0:0]
+            elif isinstance(pixel_values, torch.Tensor) and pixel_values.numel() > 0:
+                empty_pixel_values = pixel_values[0][0:0]
+            else:
+                # 如果 pixel_values 为空，创建一个空张量
+                device = cur_inputs_embeds.device
+                dtype = cur_inputs_embeds.dtype
+                empty_pixel_values = torch.empty((0, cur_inputs_embeds.shape[-1]), device=device, dtype=dtype)
+            cur_inputs_embeds = torch.cat([cur_inputs_embeds, empty_pixel_values], dim=0)
             cur_cond_ids = cond_ids[batch_idx]
             cur_seg_ids = seg_ids[batch_idx]
             new_inputs_embeds.append(cur_inputs_embeds)
@@ -197,8 +206,12 @@ def prepare_inputs_labels_for_multimodal(
                 token_type = all_special_token_indices[i + 1][1]
 
                 if token_type == "image":
-                    cur_pixel_values = pixel_values[cur_image_idx]
-                    cur_image_idx += 1
+                    # 使用 batch_idx 来索引 pixel_values，因为每个样本对应一个 pixel_values
+                    # 如果 pixel_values 是列表，直接使用 batch_idx；如果是张量，也使用 batch_idx
+                    if isinstance(pixel_values, list):
+                        cur_pixel_values = pixel_values[batch_idx]
+                    else:
+                        cur_pixel_values = pixel_values[batch_idx]
                     cur_new_inputs_embeds.append(
                         cur_pixel_values.to(
                             dtype=cur_inputs_embeds.dtype if cur_inputs_embeds.numel() > 0 else torch.float32
