@@ -1,8 +1,10 @@
 # 大文件目录（不上传）
 inits/
 checkpoints/
-wkdrs/
-wkdrs*/
+# wkdrs/ - 允许上传代码，但忽略其中的大文件（通过 wkdrs/.gitignore 控制）
+# 注意：wkdrs/ 和 wkdrs*/ 不再在这里忽略，改为在 wkdrs/.gitignore 中控制
+# 但排除 s1_seg_finetune_false 目录
+wkdrs/s1_seg_finetune_false/
 work_dirs/
 datas/
 

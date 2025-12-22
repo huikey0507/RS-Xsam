@@ -1,0 +1,61 @@
+# wkdrs 目录下的 .gitignore
+# 只忽略大文件，允许上传代码文件
+
+# 模型权重文件
+*.pth
+*.pt
+*.bin
+*.safetensors
+*.ckpt
+
+# 图片文件
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.bmp
+*.webp
+
+# 视频文件
+*.mp4
+*.avi
+*.mov
+*.mkv
+
+# 日志文件
+*.log
+*.out
+
+# 检查点目录（通常包含大文件）
+**/iter_*/
+**/epoch_*/
+**/checkpoint*/
+**/checkpoints/
+
+# 可视化输出目录（但允许其中的代码文件）
+**/vis_data/*
+!**/vis_data/*.py
+!**/vis_data/*.yaml
+!**/vis_data/*.yml
+!**/vis_data/*.json
+**/visualization/
+**/demo_outputs/
+
+# 临时文件
+**/.gradio/
+**/nohup.out
+**/*.tmp
+**/*.cache
+
+# Python缓存
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# 其他大文件
+*.zip
+*.tar
+*.tar.gz
+*.rar
+*.7z

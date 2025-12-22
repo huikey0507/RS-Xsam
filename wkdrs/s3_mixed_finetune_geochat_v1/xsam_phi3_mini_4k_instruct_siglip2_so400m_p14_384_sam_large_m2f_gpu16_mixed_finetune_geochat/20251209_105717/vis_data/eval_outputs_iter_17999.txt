@@ -1,0 +1,8 @@
+Eval output 1:
+<|user|>
+<image>
+Can you describe this image in detail? Please elaborate in your response.<|end|>
+<|assistant|>
+Sure, the image is of a bridge at the bottom right.<|end|>
+
+

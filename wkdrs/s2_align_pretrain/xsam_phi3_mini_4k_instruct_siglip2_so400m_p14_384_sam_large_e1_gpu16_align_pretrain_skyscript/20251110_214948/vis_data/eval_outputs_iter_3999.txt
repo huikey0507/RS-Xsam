@@ -1,0 +1,8 @@
+Eval output 1:
+<|user|>
+<image>
+Can you describe this image in detail? Please elaborate in your response.<|end|>
+<|assistant|>
+a natural waterway of river<|end|>
+
+
