@@ -1,11 +1,20 @@
 # 大文件目录（不上传）
 inits/
 checkpoints/
-# wkdrs/ - 允许上传代码，但忽略其中的大文件（通过 wkdrs/.gitignore 控制）
-# 注意：wkdrs/ 和 wkdrs*/ 不再在这里忽略，改为在 wkdrs/.gitignore 中控制
-# 但排除 s1_seg_finetune_false 目录
-wkdrs/s1_seg_finetune_false/
 work_dirs/
+wkdrs/
+wkdrs*/
+wkdirs/
+output/
+outputs/
+demo_outputs/
+eval_results/
+runs/
+validation_results*/
+labeled_visualization/
+labeled_visualization*/
+training_samples_visualization/
+test_images/
 datas/
 
 # 模型权重文件
@@ -18,22 +27,20 @@ datas/
 # Python缓存
 __pycache__/
 *.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
 
 # 日志
 *.log
+nohup.out
+*.out
 
 # IDE
 .vscode/
 .idea/
 
 # 评估结果和图片
-eval_results/
-validation_results*/
-demo_outputs/
-test_images/
-labeled_visualization/
-labeled_visualization*/
-training_samples_visualization/
 *.png
 *.jpg
 *.jpeg
@@ -41,10 +48,11 @@ training_samples_visualization/
 *.bmp
 
 # 视频文件
-docs/videos/*.mp4
 *.mp4
 
 # 其他临时文件
 .gradio/
-nohup.out
-*.out
+.DS_Store
+*.swp
+*.swo
+*~
