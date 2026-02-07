@@ -1,8 +1,0 @@
-Eval output 1:
-<|user|>
-<image>
-Can you describe this image in detail? Please elaborate in your response.<|end|>
-<|assistant|>
-Sure, the image at the top left of the screen is a white ship.<|end|>
-
-

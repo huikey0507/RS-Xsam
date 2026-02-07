@@ -378,3 +378,6 @@ class GenericSegEvaluator(BaseSegEvaluator):
             raise ValueError(f"Unknown dataset name: {self.data_name}")
 
         print_log(f"{self.data_name} evaluation results:\n{table}", logger="current")
+        
+        # 返回表格结果以便保存到文件
+        return table

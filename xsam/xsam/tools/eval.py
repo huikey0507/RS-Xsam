@@ -623,6 +623,9 @@ def evaluate_dataset(
                         f.write(f"{key}: {value}\n")
                     else:
                         f.write(f"{key}: {value}\n")
+            elif isinstance(eval_results, str):
+                # 如果是字符串（表格格式），直接写入
+                f.write(eval_results)
             elif hasattr(eval_results, '__str__'):
                 f.write(str(eval_results))
             else:

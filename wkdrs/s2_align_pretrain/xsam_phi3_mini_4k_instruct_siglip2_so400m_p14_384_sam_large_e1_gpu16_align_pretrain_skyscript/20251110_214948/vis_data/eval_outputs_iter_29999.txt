@@ -1,8 +1,0 @@
-Eval output 1:
-<|user|>
-<image>
-Can you describe this image in detail? Please elaborate in your response.<|end|>
-<|assistant|>
-a natural lake with man made pier, surrounded by natural water with water of lake; road of footway; man made pier with surface of wood; natural water with water of lake and man made pier; man made pier with surface of wood and water of lake<|end|>
-
-

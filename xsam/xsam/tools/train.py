@@ -11,10 +11,17 @@ import torch
 import torch.distributed as dist
 
 # 在导入其他模块之前，确保 xsam 模块可以被找到
-# 获取当前脚本所在目录的父目录（xsam/xsam/），并将其添加到 sys.path
+# 添加项目根目录到Python路径
+# 获取当前文件的目录，然后向上找到项目根目录（包含xsam目录的目录）
 _current_file = osp.abspath(__file__)
 _current_dir = osp.dirname(_current_file)  # tools/
-_xsam_dir = osp.dirname(osp.dirname(_current_dir))  # xsam/xsam/
+# train.py 在 xsam/xsam/tools/ 下，需要向上3级到项目根目录
+_project_root = osp.dirname(osp.dirname(osp.dirname(_current_dir)))  # 项目根目录
+# 添加项目根目录和xsam目录到Python路径
+if _project_root not in sys.path:
+    sys.path.insert(0, _project_root)
+# 同时添加xsam目录（因为xsam模块在xsam/xsam/下）
+_xsam_dir = osp.join(_project_root, "xsam")
 if _xsam_dir not in sys.path:
     sys.path.insert(0, _xsam_dir)
 

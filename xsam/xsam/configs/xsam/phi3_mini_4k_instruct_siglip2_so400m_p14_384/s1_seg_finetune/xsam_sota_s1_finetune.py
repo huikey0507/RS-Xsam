@@ -9,6 +9,7 @@ from xtuner.dataset.samplers import LengthGroupedSampler
 from mmengine.dataset import DefaultSampler
 
 from xsam.dataset import GenericSegDataset
+from xsam.dataset.pano_seg_dataset import PanoSegDataset
 from xsam.dataset.collate_fns import xsam_collate_fn
 from xsam.dataset.process_fns import generic_seg_postprocess_fn, process_map_fn_factory
 from xsam.dataset.processors import SamImageProcessor
@@ -28,23 +29,17 @@ code_dir = getenv("CODE_DIR", "./xsam/")
 data_dir = getenv("DATA_DIR", "./datas/")  # 修改为datas
 init_dir = getenv("INIT_DIR", "./inits/")
 work_dir = getenv("WORK_DIR", "./wkdrs/")
+root_dir = getenv("ROOT_DIR", "./")
 
 # Model
 seg_encoder_name_or_path = init_dir + "sam-vit-large"
 seg_decoder_name_or_path = init_dir + "mask2former-swin-large-coco-panoptic"
 
-# Data - 多数据集配置
-# SOTA数据集路径
-sota_data_root = data_dir + "sota/"
-sota_train_data_path = sota_data_root + "train_annotations.json"
-sota_train_image_folder = sota_data_root + "train/images"
-sota_train_panseg_map_folder = sota_data_root + "train/panoptic_labels"
-
-# LandDiscover数据集路径
-landdiscover_data_root = "/mnt_llm_A100_V1/pxy/data/landdiscover_panoptic/train/SIOR/"
-landdiscover_train_data_path = landdiscover_data_root + "gt_remap_panoptic_coco_dense/annotations/panoptic_annotations.json"
-landdiscover_train_image_folder = landdiscover_data_root + "img/"
-landdiscover_train_panseg_map_folder = landdiscover_data_root + "gt_remap_panoptic_coco_dense/panoptic_rgb_ids/"
+# Data - Pano数据集配置
+pano_data_root = data_dir + "pano/"
+pano_train_data_path = pano_data_root + "annotations_train.json"
+pano_train_image_folder = pano_data_root + "train/images"
+pano_train_panseg_map_folder = pano_data_root + "train/panoptic_labels"
 
 # 验证集路径（训练时不使用，仅用于后续评估）
 # val_data_path = data_root + "val_annotations.json"
@@ -92,7 +87,7 @@ model = dict(
     connector_hidden_dim=512,
     connector_scale_factor=[4, 2, 1, 0.5],
     # 加载第一阶段COCO数据集训练的预训练权重
-    s1_pretrained_pth="/mnt_llm_A100_V1/shui/LAE/X-SAM/X-SAM/checkpoints/s1_seg_finetune/xsam_sam_large_m2f_e36_gpu16_seg_finetune/pytorch_model.bin",
+    s1_pretrained_pth=root_dir + "checkpoints/s1_seg_finetune/xsam_sam_large_m2f_e36_gpu16_seg_finetune/pytorch_model.bin",
     segmentor=dict(
         type=XSegmentor,
         encoder=dict(
@@ -109,7 +104,7 @@ model = dict(
                 use_backbone=False,
                 feature_channels=[512, 1024, 2048],
                 num_feature_levels=3,
-                num_labels=39,  # 设置为您自己的数据集的39类
+                num_labels=41,  # Pano数据集实际使用的类别数（映射后为0-40，背景类为41）
                 trust_remote_code=True,
             ),
             torch_dtype=torch.bfloat16,
@@ -132,42 +127,23 @@ train_extra_image_processor.update(
     }
 )
 
-# SOTA训练集配置
-sota_panoptic_genseg_dataset = dict(
-    type=GenericSegDataset,
-    data_path=sota_train_data_path,  # SOTA训练集标注文件
-    image_folder=sota_train_image_folder,
-    panseg_map_folder=sota_train_panseg_map_folder,
+# Pano训练集配置（使用自定义数据集类处理类别ID映射）
+pano_panoptic_genseg_dataset = dict(
+    type=PanoSegDataset,
+    data_path=pano_train_data_path,  # Pano训练集标注文件
+    image_folder=pano_train_image_folder,
+    panseg_map_folder=pano_train_panseg_map_folder,
     extra_image_processor=train_extra_image_processor,
     task_name="genseg",
-    data_name="sota_panoptic_genseg_train",  # SOTA训练集名称
+    data_name="pano_panoptic_genseg_train",  # Pano训练集名称
     pad_image_to_square=True,
-)
-
-# LandDiscover训练集配置
-landdiscover_panoptic_genseg_dataset = dict(
-    type=GenericSegDataset,
-    data_path=landdiscover_train_data_path,  # LandDiscover训练集标注文件
-    image_folder=landdiscover_train_image_folder,
-    panseg_map_folder=landdiscover_train_panseg_map_folder,
-    extra_image_processor=train_extra_image_processor,
-    task_name="genseg",
-    data_name="landdiscover_panoptic_genseg_train",  # LandDiscover训练集名称
-    pad_image_to_square=True,
-)
-
-# 合并数据集配置
-from xsam.dataset import ConcatDataset
-combined_dataset = dict(
-    type=ConcatDataset,
-    datasets=[sota_panoptic_genseg_dataset, landdiscover_panoptic_genseg_dataset],
 )
 
 train_dataloader = dict(
     batch_size=batch_size,
     num_workers=dataloader_num_workers,
     pin_memory=True,
-    dataset=combined_dataset,  # 使用合并的数据集
+    dataset=pano_panoptic_genseg_dataset,  # 使用Pano数据集
     sampler=dict(
         type=DefaultSampler,
         shuffle=True

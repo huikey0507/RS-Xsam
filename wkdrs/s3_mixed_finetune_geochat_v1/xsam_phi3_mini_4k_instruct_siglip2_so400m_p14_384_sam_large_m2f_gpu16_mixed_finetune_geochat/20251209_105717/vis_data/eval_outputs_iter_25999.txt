@@ -1,8 +1,0 @@
-Eval output 1:
-<|user|>
-<image>
-Can you describe this image in detail? Please elaborate in your response.<|end|>
-<|assistant|>
-Sure, the image in the top right of the image is a large ship-large ship close to each other at the top right.<|end|>
-
-

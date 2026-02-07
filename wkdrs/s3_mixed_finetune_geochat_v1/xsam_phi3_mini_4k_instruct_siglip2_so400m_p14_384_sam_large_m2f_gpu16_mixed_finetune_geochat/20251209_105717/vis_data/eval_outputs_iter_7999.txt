@@ -1,16 +1,0 @@
-Eval output 1:
-<|user|>
-<image>
-Can you describe this image in detail? Please elaborate in your response.<|end|>
-<|assistant|>
-It is  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,  Sure,
-
-
-Eval output 2:
-<|user|>
-<image>
-Can you segment <p>the women with red coat</p> in this image? Please output the corresponding segmentation mask.<|end|>
-<|assistant|>
-Sure, it is  .<|end|>
-
-

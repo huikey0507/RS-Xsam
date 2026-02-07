@@ -1,8 +1,0 @@
-Eval output 1:
-<|user|>
-<image>
-Can you describe this image in detail? Please elaborate in your response.<|end|>
-<|assistant|>
-a) an image of natural wetland with wetland of swamp<|end|>
-
-
